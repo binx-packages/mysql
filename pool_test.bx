@@ -1,0 +1,354 @@
+// The pool, time limits, cancelling, several servers and shards, against
+// a real server: run with ./test.sh (a read-only server listens on 53307).
+
+import mysql
+import process
+import time
+
+fn url() -> String {
+  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+}
+
+fn at(base: String, db: String) -> String {
+  base.replace("/shop?", "/{db}?")
+}
+
+fn failure(r: List[mysql.Row]!) -> Error {
+  match r {
+    ok(_) -> panic("it worked")
+    err(e) -> e
+  }
+}
+
+// ------------------------------------------------------------ the pool
+
+fn counter(db: mysql.Conn, n: Int, done: Channel[String]) {
+  match db.one("select cast(? as signed) + 1 as next", ["{n}"]) {
+    ok(r) -> done.send("{r.int("next") ?? 0}")
+    err(e) -> done.send(e.message)
+  }
+}
+
+fn test_a_pool_shared_by_many_processes() -> ! {
+  let db = mysql.pool(url(), 3)
+  let done: Channel[String] = channel()
+  for n in 0..20 {
+    spawn counter(db, n, done)
+  }
+  var total = 0
+  for _ in 0..20 {
+    total += (done.receive() ?? "0").to_int() ?? -1000
+  }
+  assert_eq(total, 210)
+
+  // Every call kind goes through the pool.
+  db.run("drop table if exists pooled; create table pooled (id int auto_increment primary key, name varchar(20))")
+  assert_eq(db.insert("insert into pooled (name) values (?)", ["Ana"]), 1)
+  assert_eq(db.exec("update pooled set name = ?", ["Bia"]), 1)
+  db.ping()
+  assert_eq(db.status(), "idle")
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    tx.exec("insert into pooled (name) values (?)", ["Caio"])
+  })
+  assert_eq(db.query("select * from pooled", []).len(), 2)
+
+  // A failure on a borrowed connection gives it back.
+  assert_eq(failure(db.query("select * from nowhere", [])).fields["code"] ?? "", "1146")
+  match db.transaction(fn(tx: mysql.Conn) -> ! { tx.run("selec") }) {
+    ok -> panic("it worked")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1064")
+  }
+  match db.run("selec") {
+    ok(_) -> panic("it worked")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1064")
+  }
+  match db.exec("selec", []) {
+    ok(_) -> panic("it worked")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1064")
+  }
+
+  // What needs one connection: refused on the pool, fine on acquire.
+  match db.prepare("select 1") {
+    ok(_) -> panic("prepared on a pool")
+    err(e) -> assert(e.message.contains("acquire"), e.message)
+  }
+  match db.cancel() {
+    ok -> panic("cancelled on a pool")
+    err(e) -> assert(e.message.contains("acquire"), e.message)
+  }
+  let one = db.acquire()
+  let st = one.prepare("select 2 as two")
+  assert_eq(st.fetch([])[0].int("two") ?? 0, 2)
+  st.release()
+
+  // A transaction left open is rolled back when it comes back.
+  one.begin()
+  one.exec("insert into pooled (name) values (?)", ["Lost"])
+  one.close()
+  assert_eq(db.query("select * from pooled where name = 'Lost'", []).len(), 0)
+
+  db.close()
+  match db.query("select 1", []) {
+    ok(_) -> panic("a closed pool answered")
+    err(e) -> assert(e.message.contains("the pool is closed"), e.message)
+  }
+  match one.acquire() {
+    ok(_) -> panic("acquire on a connection")
+    err(e) -> assert(e.message.contains("from a pool"), e.message)
+  }
+}
+
+fn test_pools_that_cant_start() -> ! {
+  match mysql.pool(url(), 0) {
+    ok(_) -> panic("an empty pool")
+    err(e) -> assert(e.message.contains("at least 1"), e.message)
+  }
+  match mysql.pool("mysql://caching_user:wrong@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem", 2) {
+    ok(_) -> panic("a wrong password")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1045")
+  }
+}
+
+fn crasher(db: mysql.Conn, ready: Channel[Bool]) -> ! {
+  let c = db.acquire()
+  c.begin()
+  ready.send(true)
+  panic("a process that dies holding a connection")
+}
+
+fn test_a_process_that_crashes_loses_no_connection() -> ! {
+  let db = mysql.pool(url(), 1)
+  let ready: Channel[Bool] = channel()
+  let p = spawn crasher(db, ready)
+  let _ = ready.receive()
+  let _ = p.wait()
+
+  // The only connection came back (closed and replaced).
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+  db.close()
+}
+
+fn killer(id: Int, done: Channel[Bool]) -> ! {
+  let admin = mysql.connect(url())
+  admin.run("kill {id}")
+  admin.close()
+  done.send(true)
+}
+
+fn test_a_broken_connection_is_replaced() -> ! {
+  let db = mysql.pool(url(), 1)
+  let c = db.acquire()
+  let id = c.one("select connection_id() as id", []).int("id") ?? 0
+  c.close()
+
+  let done: Channel[Bool] = channel()
+  spawn killer(id, done)
+  let _ = done.receive()
+
+  // The killed one fails once, then is replaced.
+  match db.query("select 1", []) {
+    ok(_) -> {}
+    err(_) -> {}
+  }
+  assert_eq(db.one("select 2 as two", []).int("two") ?? 0, 2)
+  db.close()
+}
+
+// ------------------------------------------------------------ time limits and cancelling
+
+fn sleeper(c: mysql.Conn, out: Channel[String]) {
+  match c.query("select sleep(5) as slept", []) {
+    ok(rows) -> out.send("finished {rows[0].int("slept") ?? -1}")
+    err(e) -> out.send(e.fields["code"] ?? e.message)
+  }
+}
+
+fn test_a_slow_statement_is_stopped() -> ! {
+  let c = mysql.connect(url()).with_timeout(300)
+  let t0 = time.now_ms()
+  let e = failure(c.query("select sleep(5)", []))
+  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert_eq(e.fields["timeout"] ?? "", "yes")
+  assert(time.now_ms() - t0 < 3000, "took {time.now_ms() - t0} ms")
+
+  // The same from the address; 0 waits as long as it takes.
+  let limited = mysql.connect(url() + "&timeout=300")
+  assert_eq(mysql.kind_text(failure(limited.query("select sleep(5)", [])).kind), "Unavailable")
+  let patient = mysql.connect(url() + "&timeout=300").with_timeout(0)
+  assert_eq(patient.one("select sleep(0.5) as s", []).int("s") ?? -1, 0)
+  patient.close()
+}
+
+fn test_cancel_from_another_process() -> ! {
+  let c = mysql.connect(url())
+  let out: Channel[String] = channel()
+  spawn sleeper(c, out)
+  time.sleep(300)
+  c.cancel()
+
+  // MySQL ends the statement early: an error (1317), or, when SLEEP
+  // itself is interrupted, the row it gives (1).
+  let got = out.receive() ?? "nothing"
+  assert(got == "1317" or got == "finished 1", got)
+  assert_eq(c.one("select 3 as three", []).int("three") ?? 0, 3)
+  c.close()
+}
+
+// ------------------------------------------------------------ several servers
+
+fn test_a_primary_and_a_replica() -> ! {
+  let both = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+
+  let writer = mysql.connect(both + "&target_session_attrs=read-write")
+  assert_eq(writer.one("select @@global.read_only as ro", []).int("ro") ?? -1, 0)
+  writer.close()
+
+  let reader = mysql.connect(both + "&target_session_attrs=standby")
+  assert_eq(reader.one("select @@global.read_only as ro", []).int("ro") ?? -1, 1)
+  reader.close()
+
+  for kind in ["read-only", "prefer-standby", "primary", "any"] {
+    mysql.connect(both + "&target_session_attrs={kind}&load_balance_hosts=random").close()
+  }
+
+  // Only the primary: no standby will do; a server that's down is skipped.
+  let only = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53399,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem&connect_timeout=2"
+  match mysql.connect(only + "&target_session_attrs=standby") {
+    ok(_) -> panic("a standby")
+    err(e) -> assert(e.message.contains("no server in the address will do"), e.message)
+  }
+  mysql.connect(only + "&target_session_attrs=primary").close()
+
+  // The other way to write servers: IPv6 in brackets, default ports.
+  match mysql.connect("mysql://u@[::1]:53398/shop?connect_timeout=1") {
+    ok(_) -> panic("connected")
+    err(e) -> assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  }
+}
+
+// ------------------------------------------------------------ shards
+
+fn test_rows_spread_over_shards() -> ! {
+  let urls = [at(url(), "shard_1"), at(url(), "shard_2"), at(url(), "shard_3")]
+  let db = mysql.shards(urls, 2)
+
+  for shard in db.all() {
+    shard.run("drop table if exists orders; create table orders (customer varchar(20), total decimal(8,2))")
+  }
+  for customer in ["ana", "bia", "caio", "davi", "eva", "fabi"] {
+    db.on(customer).exec("insert into orders values (?, ?)", [customer, "42.50"])
+  }
+
+  // Each customer's rows are in their database only, and every program
+  // with the same list (in any order) finds the same one.
+  let other = mysql.shards([urls[2], urls[0], urls[1]], 1)
+  var total = 0
+  for customer in ["ana", "bia", "caio", "davi", "eva", "fabi"] {
+    assert_eq(db.shard_of(customer), other.shard_of(customer))
+    assert_eq(db.on(customer).query("select * from orders where customer = ?", [customer]).len(), 1)
+  }
+  for shard in db.all() {
+    total += shard.one("select count(*) as n from orders", []).int("n") ?? 0
+  }
+  assert_eq(total, 6)
+  other.close()
+  db.close()
+
+  match mysql.shards([], 1) {
+    ok(_) -> panic("no shards")
+    err(e) -> assert(e.message.contains("at least one"), e.message)
+  }
+  match mysql.shards([urls[0], urls[0]], 1) {
+    ok(_) -> panic("twice")
+    err(e) -> assert(e.message.contains("listed twice"), e.message)
+  }
+  match mysql.shards([urls[0], "postgres://nope"], 1) {
+    ok(_) -> panic("a bad address")
+    err(e) -> assert(e.message.contains("mysql://"), e.message)
+  }
+  match mysql.shards([urls[0], "mysql://caching_user:wrong@127.0.0.1:53306/shard_2?ssl_mode=require&ssl_ca=testdata/ca.pem"], 1) {
+    ok(_) -> panic("a wrong password")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1045")
+  }
+}
+
+// ------------------------------------------------------------ tracing
+
+fn heard_start(attrs: List[String]) -> String {
+  attrs.join("|")
+}
+
+fn heard_end(token: String, attrs: List[String]) {
+  print("trace {token} => {attrs.join("|")}")
+}
+
+fn test_statements_are_traced() -> ! {
+  let db = mysql.connect(url()).traced(heard_start, heard_end)
+  db.one("select ? as v", ["secret value"])
+  db.run("set @x = 1")
+  match db.run("selec") {
+    ok(_) -> {}
+    err(_) -> {}
+  }
+  let st = db.prepare("select 1 as one")
+  st.fetch([])
+  st.apply([])
+  st.release()
+  match db.prepare("select ?") {
+    ok(p) -> {
+      match p.fetch([]) {
+        ok(_) -> {}
+        err(_) -> {}
+      }
+      p.release()
+    }
+    err(_) -> {}
+  }
+  db.close()
+
+  let pool = mysql.pool(url(), 1).traced(heard_start, heard_end)
+  pool.query("select 1", [])
+  pool.close()
+}
+
+fn waiter(db: mysql.Conn, out: Channel[String]) {
+  match db.query("select 1", []) {
+    ok(_) -> out.send("answered")
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn test_closing_a_pool_while_processes_wait() -> ! {
+  let db = mysql.pool(url(), 1)
+  let held = db.acquire()
+
+  // One waits, then gives up (its process stops); another waits until
+  // the pool closes.
+  let out: Channel[String] = channel()
+  let gone = spawn waiter(db, out)
+  time.sleep(100)
+  gone.stop()
+  spawn waiter(db, out)
+  time.sleep(100)
+
+  db.close()
+  assert_eq(out.receive() ?? "", "mysql: the pool is closed")
+  held.close()
+}
+
+fn test_servers_of_the_wrong_kind() -> ! {
+  let replica = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+  let primary = url()
+  match mysql.connect(replica + "&target_session_attrs=primary") {
+    ok(_) -> panic("a primary")
+    err(e) -> assert(e.message.contains("isn't a primary (writable)"), e.message)
+  }
+  match mysql.connect(primary + "&target_session_attrs=read-only") {
+    ok(_) -> panic("read-only")
+    err(e) -> assert(e.message.contains("isn't read-only"), e.message)
+  }
+  match mysql.connect(replica + "&target_session_attrs=read-write") {
+    ok(_) -> panic("writable")
+    err(e) -> assert(e.message.contains("isn't accepting writes"), e.message)
+  }
+}

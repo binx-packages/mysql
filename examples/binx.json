@@ -1,0 +1,6 @@
+{
+  "name": "mysql_examples",
+  "dependencies": {
+    "mysql": ".."
+  }
+}

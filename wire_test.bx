@@ -1,0 +1,736 @@
+// The protocol, against pretend servers: logins, login methods switched
+// midway, binary rows of every type, server errors, and servers that
+// misbehave. No real server needed: each test plays the server's part.
+
+import crypto
+import mysql
+import net
+import time
+
+// ------------------------------------------------------------ the pretend server's tools
+
+fn b(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("a byte out of range")
+}
+
+fn text(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+fn z() -> Bytes {
+  b([0])
+}
+
+fn le16(n: Int) -> Bytes {
+  b([n & 255, (n >> 8) & 255])
+}
+
+fn le32(n: Int) -> Bytes {
+  b([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
+}
+
+fn lenenc(s: Bytes) -> Bytes {
+  b([s.len()]) + s
+}
+
+// Sends one packet with sequence number `seq`.
+fn send(c: net.Conn, seq: Int, payload: Bytes) {
+  let n = payload.len()
+  let _ = c.write_bytes(b([n & 255, (n >> 8) & 255, (n >> 16) & 255, seq]) + payload)
+}
+
+// Reads one packet from the client: its payload. Packets a client sends
+// in one write may come together, so what's left is kept in `held`.
+type Wire {
+  c: net.Conn
+  held: Bytes
+
+  fn next(self) -> Got {
+    var buf = self.held
+    while buf.len() < 4 {
+      buf = buf + (self.c.read_bytes() ?? panic("the client left"))
+    }
+    let n = buf.byte(0) | (buf.byte(1) << 8) | (buf.byte(2) << 16)
+    while buf.len() < 4 + n {
+      buf = buf + (self.c.read_bytes() ?? panic("the client left"))
+    }
+    Got(buf.slice(4, 4 + n), buf.byte(3), Wire(self.c, buf.slice(4 + n, buf.len())))
+  }
+}
+
+type Got {
+  payload: Bytes
+  seq: Int
+  wire: Wire
+}
+
+// A greeting: version 10, connection 7, a 20-byte challenge, the login
+// method, and every capability but TLS.
+fn nonce() -> Bytes {
+  text("abcdefghijklmnopqrst")
+}
+
+fn greeting(plugin: String) -> Bytes {
+  let caps = 4294967295 - 2048
+  b([10]) + text("8.4.0-pretend") + z() + le32(7) + nonce().slice(0, 8) + z() + le16(caps & 65535) + b([45]) + le16(2) + le16(caps >> 16) + b([21]) + b([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) + nonce().slice(8, 20) + z() + text(plugin) + z()
+}
+
+fn ok_packet() -> Bytes {
+  b([0, 0, 0, 2, 0, 0, 0])
+}
+
+fn err_packet(code: Int, state: String, message: String) -> Bytes {
+  b([255]) + le16(code) + text("#" + state) + text(message)
+}
+
+// The login the client sends: who, and its answer to the challenge.
+type Login {
+  user: String
+  reply: Bytes
+  plugin: String
+  wire: Wire
+}
+
+fn read_login(w: Wire) -> Login {
+  let got = w.next()
+  let p = got.payload
+  var at = 32
+  var user = ""
+  while p.byte(at) != 0 {
+    at += 1
+  }
+  user = p.slice(32, at).to_string() ?? ""
+  at += 1
+  let n = p.byte(at)
+  let reply = p.slice(at + 1, at + 1 + n)
+  at += 1 + n
+  // The database, then the method.
+  var end = at
+  while p.byte(end) != 0 {
+    end += 1
+  }
+  let first = p.slice(at, end).to_string() ?? ""
+  var plugin = first
+  if not first.ends_with("_password") {
+    var e2 = end + 1
+    while p.byte(e2) != 0 {
+      e2 += 1
+    }
+    plugin = p.slice(end + 1, e2).to_string() ?? ""
+  }
+  Login(user, reply, plugin, got.wire)
+}
+
+fn native(password: String, challenge: Bytes) -> Bytes {
+  let one = crypto.sha1(password.to_bytes())
+  let two = crypto.sha1(one)
+  let three = crypto.sha1(challenge + two)
+  var out: List[Int] = []
+  for i in 0..20 {
+    out.push(one.byte(i) ^ three.byte(i))
+  }
+  b(out)
+}
+
+fn sha2(password: String, challenge: Bytes) -> Bytes {
+  let one = crypto.sha256(password.to_bytes())
+  let two = crypto.sha256(crypto.sha256(one) + challenge)
+  var out: List[Int] = []
+  for i in 0..32 {
+    out.push(one.byte(i) ^ two.byte(i))
+  }
+  b(out)
+}
+
+// After the login: OK to `set names`, then answers to each command until
+// the client quits.
+fn serve_after_login(w: Wire, answers: List[List[Bytes]]) {
+  var wire = w
+  var i = 0
+  while true {
+    let got = wire.next()
+    wire = got.wire
+    if got.payload.byte(0) == 1 {
+      return
+    }
+    // COM_STMT_CLOSE has no answer.
+    if got.payload.byte(0) == 25 {
+      continue
+    }
+    if i < answers.len() {
+      var seq = 1
+      for p in answers[i] {
+        send(wire.c, seq, p)
+        seq += 1
+      }
+    } else {
+      send(wire.c, 1, ok_packet())
+    }
+    i += 1
+  }
+}
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+fn url(port: Int) -> String {
+  "mysql://ana:secret@127.0.0.1:{port}/shop?ssl_mode=disable"
+}
+
+fn failure(c: mysql.Conn!) -> Error {
+  match c {
+    ok(_) -> panic("it connected")
+    err(e) -> e
+  }
+}
+
+// ------------------------------------------------------------ logins
+
+fn native_server(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("mysql_native_password"))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  if login.user != "ana" or login.reply.hex() != native("secret", nonce()).hex() or login.plugin != "mysql_native_password" {
+    send(c, 2, err_packet(1045, "28000", "Access denied for user 'ana'"))
+    return
+  }
+  send(c, 2, ok_packet())
+  serve_after_login(login.wire, [])
+  c.close()
+}
+
+fn test_mysql_native_password() -> ! {
+  let l = listen(23301)
+  spawn native_server(l)
+  let db = mysql.connect(url(23301))?
+  assert_eq(db.server_version(), "8.4.0-pretend")
+  assert_eq(db.is_mariadb(), false)
+  db.close()
+  l.close_listener()
+}
+
+fn test_a_wrong_password_is_unauthorized() -> ! {
+  let l = listen(23302)
+  spawn native_server(l)
+  let e = failure(mysql.connect("mysql://ana:wrong@127.0.0.1:23302/shop?ssl_mode=disable"))
+  assert_eq(mysql.kind_text(e.kind), "Unauthorized")
+  assert_eq(e.message, "mysql: Access denied for user 'ana' [1045]")
+  assert_eq(e.fields["sqlstate"] ?? "", "28000")
+  l.close_listener()
+}
+
+// caching_sha2_password: the fast login (3), then OK.
+fn fast_server(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("caching_sha2_password"))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  if login.reply.hex() != sha2("secret", nonce()).hex() {
+    send(c, 2, err_packet(1045, "28000", "Access denied"))
+    return
+  }
+  send(c, 2, b([1, 3]))
+  send(c, 3, ok_packet())
+  serve_after_login(login.wire, [])
+  c.close()
+}
+
+fn test_caching_sha2_fast_login() -> ! {
+  let l = listen(23303)
+  spawn fast_server(l)
+  let db = mysql.connect(url(23303))?
+  db.close()
+  l.close_listener()
+}
+
+// caching_sha2_password asking for the whole password (4), on a
+// connection without TLS and without the server's key: refused by the
+// client, which says what to set.
+fn full_server(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("caching_sha2_password"))
+  let _ = read_login(Wire(c, z().slice(0, 0)))
+  send(c, 2, b([1, 4]))
+  // Whatever comes next: the client must not have sent the password.
+  match c.read_bytes() {
+    none -> {}
+    some(more) -> {
+      if more.hex().contains(text("secret").hex()) {
+        panic("the password was sent in clear text")
+      }
+    }
+  }
+  c.close()
+}
+
+fn test_the_whole_password_never_travels_in_clear_text() -> ! {
+  let l = listen(23304)
+  spawn full_server(l)
+  let e = failure(mysql.connect(url(23304)))
+  assert_eq(mysql.kind_text(e.kind), "Forbidden")
+  assert(e.message.contains("ssl_mode=require"), e.message)
+  assert(e.message.contains("server_public_key"), e.message)
+  l.close_listener()
+}
+
+// An auth switch to mysql_native_password, with a new challenge.
+fn switch_server(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("caching_sha2_password"))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  let fresh = text("ZYXWVUTSRQPONMLKJIHG")
+  send(c, 2, b([254]) + text("mysql_native_password") + z() + fresh + z())
+  let got = login.wire.next()
+  if got.payload.hex() != native("secret", fresh).hex() {
+    send(c, 4, err_packet(1045, "28000", "Access denied after the switch"))
+    return
+  }
+  send(c, 4, ok_packet())
+  serve_after_login(got.wire, [])
+  c.close()
+}
+
+fn test_a_switch_to_another_login_method() -> ! {
+  let l = listen(23305)
+  spawn switch_server(l)
+  let db = mysql.connect(url(23305))?
+  db.close()
+  l.close_listener()
+}
+
+// A switch to a method BinX doesn't know, and to clear text without TLS.
+fn odd_switch_server(l: net.Listener, plugin: String) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("mysql_native_password"))
+  let _ = read_login(Wire(c, z().slice(0, 0)))
+  send(c, 2, b([254]) + text(plugin) + z() + nonce() + z())
+  let _ = c.read_bytes()
+  c.close()
+}
+
+fn test_unknown_and_unsafe_login_methods() -> ! {
+  let l = listen(23306)
+  spawn odd_switch_server(l, "client_ed25519")
+  let e = failure(mysql.connect(url(23306)))
+  assert_eq(mysql.kind_text(e.kind), "Invalid")
+  assert(e.message.contains("client_ed25519"), e.message)
+
+  spawn odd_switch_server(l, "mysql_clear_password")
+  let clear = failure(mysql.connect(url(23306)))
+  assert_eq(mysql.kind_text(clear.kind), "Forbidden")
+  assert(clear.message.contains("only over TLS"), clear.message)
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ odd servers
+
+fn speaker(l: net.Listener, first: Bytes) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, first)
+  let _ = c.read_bytes()
+  c.close()
+}
+
+fn test_servers_that_arent_mysql() -> ! {
+  let l = listen(23307)
+
+  spawn speaker(l, b([9]) + text("old"))
+  assert(failure(mysql.connect(url(23307))).message.contains("doesn't speak MySQL's protocol"), "version 9")
+
+  // Too many connections, said before the greeting.
+  spawn speaker(l, err_packet(1040, "08004", "Too many connections"))
+  assert_eq(mysql.kind_text(failure(mysql.connect(url(23307))).kind), "Unavailable")
+
+  // TLS asked for, but not offered.
+  spawn speaker(l, greeting("mysql_native_password"))
+  let e = failure(mysql.connect("mysql://ana:secret@127.0.0.1:23307/shop?ssl_mode=require"))
+  assert(e.message.contains("doesn't accept TLS"), e.message)
+
+  l.close_listener()
+}
+
+fn test_nobody_listening() -> ! {
+  let e = failure(mysql.connect("mysql://ana:secret@127.0.0.1:23399/shop?connect_timeout=2"))
+  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+}
+
+// ------------------------------------------------------------ addresses
+
+fn test_addresses_that_dont_work() -> ! {
+  let bad = [
+    ["postgres://ana@localhost/shop", "must start with mysql://"],
+    ["mysql://localhost/shop", "needs a user"],
+    ["mysql://ana@localhost:99999/shop", "port"],
+    ["mysql://ana@localhost/shop?sslmode=sometimes", "ssl_mode must be"],
+    ["mysql://ana@localhost/shop?colour=blue", "unknown setting \"colour\""],
+    ["mysql://ana@localhost/shop?timeout=soon", "timeout must be a whole number"],
+    ["mysql://ana@localhost/shop?target_session_attrs=mine", "target_session_attrs must be"],
+    ["mysql://ana@localhost/shop?load_balance_hosts=always", "load_balance_hosts must be"],
+    ["mysql://ana@localhost/shop?allow_public_key_retrieval=maybe", "allow_public_key_retrieval must be"],
+  ]
+  for pair in bad {
+    let e = failure(mysql.connect(pair[0]))
+    assert_eq(mysql.kind_text(e.kind), "Invalid")
+    assert(e.message.contains(pair[1]), "{pair[0]}: {e.message}")
+  }
+}
+
+fn test_identifiers_are_quoted() {
+  assert_eq(mysql.identifier("orders"), "`orders`")
+  assert_eq(mysql.identifier("a`b"), "`a``b`")
+}
+
+// ------------------------------------------------------------ binary rows
+
+// A column definition: "def", the database, tables and names, then the
+// character set, length, type, flags and decimals.
+fn column(name: String, kind: Int, flags: Int, charset: Int) -> Bytes {
+  lenenc(text("def")) + lenenc(text("shop")) + lenenc(text("t")) + lenenc(text("t")) + lenenc(text(name)) + lenenc(text(name)) + b([12]) + le16(charset) + le32(255) + b([kind]) + le16(flags) + b([0, 0, 0])
+}
+
+fn end_of_rows() -> Bytes {
+  b([254, 0, 0, 2, 0, 0, 0])
+}
+
+// Every type, in binary: what a prepared statement's rows look like.
+fn typed_columns() -> List[Bytes] {
+  [
+    column("tiny", 1, 0, 63),
+    column("utiny", 1, 32, 63),
+    column("small", 2, 0, 63),
+    column("year", 13, 32, 63),
+    column("long", 3, 0, 63),
+    column("medium", 9, 0, 63),
+    column("big", 8, 0, 63),
+    column("ubig", 8, 32, 63),
+    column("ubig_small", 8, 32, 63),
+    column("single", 4, 0, 63),
+    column("double", 5, 0, 63),
+    column("day", 10, 0, 63),
+    column("at", 12, 0, 63),
+    column("at_plain", 7, 0, 63),
+    column("zero_day", 10, 0, 63),
+    column("lasted", 11, 0, 63),
+    column("no_time", 11, 0, 63),
+    column("price", 246, 0, 45),
+    column("city", 253, 0, 45),
+    column("photo", 252, 144, 63),
+    column("nothing", 253, 0, 45),
+    column("flag", 16, 32, 63),
+    column("tiny_double", 5, 0, 63),
+    column("short_at", 12, 0, 63),
+  ]
+}
+
+fn typed_row() -> Bytes {
+  // 24 columns: a NULL bitmap of (24 + 9) / 8 = 4 bytes; "nothing" is the
+  // 21st column (index 20), bit 22.
+  var row = b([0, 0, 0, 64, 0])
+  row = row + b([251])                                   // tiny: -5
+  row = row + b([250])                                   // utiny: 250
+  row = row + le16(65534)                                // small: -2
+  row = row + le16(2026)                                 // year
+  row = row + le32(4294867296)                           // long: -100000
+  row = row + le32(8388607)                              // medium
+  row = row + le32(4294967295) + le32(4294967295)        // big: -1
+  row = row + le32(4294967295) + le32(4294967295)        // ubig: 2^64 - 1
+  row = row + le32(42) + le32(0)                         // ubig_small: 42
+  row = row + le32(1069547520)                           // single: 1.5
+  row = row + le32(0) + le32(1074397184)                 // double: 3.25
+  row = row + b([4]) + le16(2026) + b([12, 20])          // day
+  row = row + b([11]) + le16(2026) + b([12, 20, 9, 5, 7]) + le32(123456)   // at
+  row = row + b([7]) + le16(1642) + b([5, 17, 23, 59, 58])                 // at_plain
+  row = row + b([0])                                     // zero_day
+  row = row + b([12, 1]) + le32(2) + b([3, 4, 5]) + le32(500)              // lasted: -51:04:05.000500
+  row = row + b([0])                                     // no_time
+  row = row + lenenc(text("12.50"))                      // price
+  row = row + lenenc(text("Montréal"))                   // city
+  row = row + lenenc(b([0, 255, 128]))                   // photo
+  row = row + lenenc(b([1]))                             // flag: BIT(1)
+  row = row + le32(0) + le32(3219128320)                 // tiny_double: -0.5
+  row = row + b([4]) + le16(2026) + b([1, 2])            // short_at: a date alone
+  row
+}
+
+fn typed_server(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("mysql_native_password"))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  send(c, 2, ok_packet())
+
+  let cols = typed_columns()
+  // The prepare's answer: statement 9, its columns, no values.
+  var prepared = [b([0]) + le32(9) + le16(cols.len()) + le16(0) + b([0]) + le16(0)]
+  for col in cols {
+    prepared.push(col)
+  }
+  var executed = [b([cols.len()])]
+  for col in cols {
+    executed.push(col)
+  }
+  executed.push(typed_row())
+  executed.push(end_of_rows())
+
+  serve_after_login(login.wire, [[ok_packet()], prepared, executed])
+  c.close()
+}
+
+fn test_every_type_in_binary_rows() -> ! {
+  let l = listen(23308)
+  spawn typed_server(l)
+  let db = mysql.connect(url(23308))?
+  let st = db.prepare("select everything")?
+  let rows = st.fetch([])?
+  assert_eq(rows.len(), 1)
+  let r = rows[0]
+
+  assert_eq(r.int("tiny") ?? 0, -5)
+  assert_eq(r.int("utiny") ?? 0, 250)
+  assert_eq(r.int("small") ?? 0, -2)
+  assert_eq(r.int("year") ?? 0, 2026)
+  assert_eq(r.int("long") ?? 0, -100000)
+  assert_eq(r.int("medium") ?? 0, 8388607)
+  assert_eq(r.int("big") ?? 0, -1)
+  assert_eq(r.string("ubig") ?? "", "18446744073709551615")
+  assert_eq(r.int("ubig_small") ?? 0, 42)
+  assert_eq(r.float("single") ?? 0.0, 1.5)
+  assert_eq(r.float("double") ?? 0.0, 3.25)
+  assert_eq(r.float("tiny_double") ?? 0.0, -0.5)
+  assert_eq(r.string("day") ?? "", "2026-12-20")
+  assert_eq(r.string("at") ?? "", "2026-12-20 09:05:07.123456")
+  assert_eq(r.string("at_plain") ?? "", "1642-05-17 23:59:58")
+  assert_eq(r.string("short_at") ?? "", "2026-01-02 00:00:00")
+  assert_eq(r.string("zero_day") ?? "", "0000-00-00")
+  assert_eq(r.string("lasted") ?? "", "-51:04:05.000500")
+  assert_eq(r.string("no_time") ?? "", "00:00:00")
+  assert_eq("{r.decimal("price") ?? "0".to_decimal() ?? panic("0")}", "12.50")
+  assert_eq(r.string("city") ?? "", "Montréal")
+  assert_eq((r.bytes("photo") ?? b([])).hex(), "00ff80")
+  assert_eq(r.bool("flag") ?? false, true)
+
+  // NULL is none, whatever the getter.
+  assert_eq(r.string("nothing") ?? "null", "null")
+  assert_eq(r.int("nothing") ?? -1, -1)
+  assert_eq(r.bool("nothing") ?? false, false)
+  assert_eq(r.columns_of().len(), 24)
+
+  // A date and a time with fractions read as time.Time.
+  let at = r.timestamp("at") ?? panic("no time")
+  assert_eq(at.year(), 2026)
+  let day = r.timestamp("day") ?? panic("no day")
+  assert_eq(day.day(), 20)
+
+  st.release()?
+  db.close()
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ servers that misbehave
+
+// Logs the client in with the native method, then answers its commands
+// in order (the first is `set names`).
+fn scripted(l: net.Listener, answers: List[List[Bytes]]) {
+  serve(l.accept() ?? panic("no client"), answers)
+}
+
+fn serve(c: net.Conn, answers: List[List[Bytes]]) {
+  send(c, 0, greeting("mysql_native_password"))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  send(c, 2, ok_packet())
+  serve_after_login(login.wire, answers)
+  c.close()
+}
+
+fn quiet(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  c.close()
+}
+
+fn test_a_server_that_hangs_up_or_sends_nothing() -> ! {
+  let l = listen(23310)
+  spawn quiet(l)
+  assert(failure(mysql.connect(url(23310))).message.contains("closed the connection"), "hung up")
+
+  spawn speaker(l, z().slice(0, 0))
+  assert(failure(mysql.connect(url(23310))).message.contains("empty packet"), "empty")
+  l.close_listener()
+}
+
+// The greeting in pieces, with pauses: the client waits for the rest.
+fn slow_greeter(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let g = greeting("mysql_native_password")
+  let n = g.len()
+  let whole = b([n & 255, (n >> 8) & 255, 0, 0]) + g
+  let _ = c.write_bytes(whole.slice(0, 2))
+  time.sleep(50)
+  let _ = c.write_bytes(whole.slice(2, 10))
+  time.sleep(50)
+  let _ = c.write_bytes(whole.slice(10, whole.len()))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  send(c, 2, ok_packet())
+  serve_after_login(login.wire, [])
+  c.close()
+}
+
+fn test_packets_that_arrive_in_pieces() -> ! {
+  let l = listen(23311)
+  spawn slow_greeter(l)
+  mysql.connect(url(23311))?.close()
+  l.close_listener()
+}
+
+fn first_method(l: net.Listener, plugin: String) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting(plugin))
+  let _ = c.read_bytes()
+  c.close()
+}
+
+fn test_a_greeting_with_an_unknown_method() -> ! {
+  let l = listen(23312)
+  spawn first_method(l, "client_ed25519")
+  assert(failure(mysql.connect(url(23312))).message.contains("client_ed25519"), "ed25519")
+  l.close_listener()
+}
+
+fn test_settings_the_server_refuses() -> ! {
+  let l = listen(23313)
+  spawn scripted(l, [[err_packet(1231, "42000", "Variable 'time_zone' can't be set to the value of 'Mars'")]])
+  let e = failure(mysql.connect(url(23313) + "&time_zone=Mars"))
+  assert(e.message.contains("time_zone"), e.message)
+  l.close_listener()
+}
+
+// Odd answers during the login.
+fn odd_login(l: net.Listener, plugin: String, answer: Bytes) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting(plugin))
+  let login = read_login(Wire(c, z().slice(0, 0)))
+  send(c, 2, b([1, 4]))
+  // The request for the key, then the answer under test.
+  let _ = login.wire.next()
+  send(c, 4, answer)
+  let _ = c.read_bytes()
+  c.close()
+}
+
+fn test_odd_answers_during_the_login() -> ! {
+  let l = listen(23314)
+  let fetching = url(23314) + "&allow_public_key_retrieval=yes"
+
+  spawn odd_login(l, "caching_sha2_password", b([1]) + text("not a key"))
+  assert(failure(mysql.connect(fetching)).message.contains("server's public key can't be used"), "a bad key")
+
+  spawn odd_login(l, "caching_sha2_password", b([7, 7]))
+  assert(failure(mysql.connect(fetching)).message.contains("first byte 7"), "an odd byte")
+  l.close_listener()
+}
+
+fn test_a_full_login_with_the_servers_key() -> ! {
+  // The key comes back, and the client answers with the encrypted
+  // password (checked by a real server in mysql_test.bx).
+  let l = listen(23315)
+  spawn odd_login(l, "caching_sha2_password", b([255]) + le16(1045) + text("#28000") + text("Access denied"))
+  let e = failure(mysql.connect(url(23315) + "&allow_public_key_retrieval=yes"))
+  assert_eq(e.fields["code"] ?? "", "1045")
+  l.close_listener()
+}
+
+// Rows, then an error halfway (a statement killed while sending rows).
+fn test_an_error_in_the_middle_of_rows() -> ! {
+  let l = listen(23316)
+  let cols = [column("n", 3, 0, 63)]
+  let prepared = [b([0]) + le32(1) + le16(1) + le16(0) + b([0]) + le16(0), cols[0]]
+  let row = b([0, 0]) + le32(5)
+  let executed = [b([1]), cols[0], row, err_packet(1317, "70100", "Query execution was interrupted")]
+  spawn scripted(l, [[ok_packet()], prepared, executed])
+
+  let db = mysql.connect(url(23316))?
+  match db.query("select n", []) {
+    ok(_) -> panic("rows")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1317")
+  }
+  db.close()
+  l.close_listener()
+}
+
+// A server that can't say whether it's read-only isn't of any kind.
+fn test_a_server_that_cant_say_what_it_is() -> ! {
+  let l = listen(23317)
+  spawn scripted(l, [[ok_packet()], [err_packet(1142, "42000", "denied")]])
+  let e = failure(mysql.connect(url(23317) + "&target_session_attrs=primary"))
+  assert(e.message.contains("isn't a primary (writable)"), e.message)
+  l.close_listener()
+}
+
+// cancel() opens a second connection, which the server refuses to obey.
+// One listener, served one connection after the other.
+fn two_connections(l: net.Listener) {
+  let first = l.accept() ?? panic("no client")
+  spawn serve(first, [])
+  serve(l.accept() ?? panic("no client"), [[ok_packet()], [err_packet(1094, "HY000", "Unknown thread id: 7")]])
+}
+
+fn test_a_cancel_the_server_refuses() -> ! {
+  let l = listen(23318)
+  spawn two_connections(l)
+  let db = mysql.connect(url(23318))?
+  match db.cancel() {
+    ok -> panic("cancelled")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1094")
+  }
+  db.close()
+  l.close_listener()
+}
+
+// A pool whose second connection is refused: the process asking gets
+// the error, and the first connection still works.
+fn one_then_full(l: net.Listener) {
+  let first = l.accept() ?? panic("no client")
+  spawn serve(first, [])
+  speaker(l, err_packet(1040, "08004", "Too many connections"))
+}
+
+fn test_a_pool_that_cant_open_another_connection() -> ! {
+  let l = listen(23319)
+  spawn one_then_full(l)
+  let db = mysql.pool(url(23319), 2)?
+  let first = db.acquire()?
+  match db.acquire() {
+    ok(_) -> panic("a second connection")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1040")
+  }
+  first.close()
+  db.close()
+  l.close_listener()
+}
+
+fn test_a_closed_connection_refuses_work() -> ! {
+  let l = listen(23320)
+  spawn scripted(l, [])
+  let db = mysql.connect(url(23320))?
+  db.close()
+  match db.ping() {
+    ok -> panic("a closed connection answered")
+    err(e) -> assert_eq(e.message, "mysql: the connection is closed")
+  }
+  l.close_listener()
+}
+
+fn test_nobody_listening_without_a_time_limit() -> ! {
+  let e = failure(mysql.connect("mysql://ana@127.0.0.1:23398/shop"))
+  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+}
+
+fn test_a_pool_whose_server_fails_a_ping() -> ! {
+  let l = listen(23321)
+  spawn scripted(l, [[ok_packet()], [err_packet(1053, "08S01", "Server shutdown in progress")]])
+  let db = mysql.pool(url(23321), 1)?
+  match db.ping() {
+    ok -> panic("it answered")
+    err(e) -> assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  }
+  db.close()
+  l.close_listener()
+}

@@ -1,0 +1,155 @@
+// The package's small pieces, one at a time: numbers and text as MySQL
+// writes them, IEEE floats from their bits, addresses. No server needed.
+
+import mysql
+
+fn b(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("a byte out of range")
+}
+
+// ------------------------------------------------------------ length-encoded numbers
+
+fn test_length_encoded_numbers_both_ways() {
+  // Each size: one byte, 0xFC + 2, 0xFD + 3, 0xFE + 8.
+  for n in [0, 250, 251, 65535, 65536, 16777215, 16777216, 4294967296] {
+    let written = mysql.lenenc_int(n)
+    let read = mysql.lenenc(written, 0)
+    assert_eq(read.value, n)
+    assert_eq(read.next, written.len())
+  }
+  assert_eq(mysql.lenenc_int(250).len(), 1)
+  assert_eq(mysql.lenenc_int(251).len(), 3)
+  assert_eq(mysql.lenenc_int(65536).len(), 4)
+  assert_eq(mysql.lenenc_int(16777216).len(), 9)
+}
+
+fn test_a_payload_of_16_mb_goes_in_two_packets() {
+  var text = "x"
+  while text.len() < 16777215 {
+    text = text + text
+  }
+  let big = text.slice(0, 16777215).to_bytes()
+  let wire = mysql.packet(3, big)
+  // Two headers: the full piece (sequence 3), then an empty one (4).
+  assert_eq(wire.len(), 16777215 + 8)
+  assert_eq(wire.byte(3), 3)
+  assert_eq(wire.byte(16777219 + 3), 4)
+  assert_eq(wire.byte(16777219), 0)
+}
+
+// ------------------------------------------------------------ floats
+
+fn test_floats_from_their_bits() {
+  assert_eq(mysql.float64(1074397184, 0), 3.25)
+  assert_eq(mysql.float64(0, 0), 0.0)
+  assert_eq(mysql.float32(1069547520), 1.5)
+  assert_eq(mysql.float32(3217031168), -1.5)
+
+  // The smallest numbers (subnormal): no hidden 1 bit.
+  assert_eq(mysql.float64(0, 1), 4.9406564584124654e-324)
+  assert(mysql.float32(1) > 0.0 and mysql.float32(1) < 1.5e-45, "{mysql.float32(1)}")
+}
+
+fn test_unsigned_64_bit_numbers_as_text() {
+  assert_eq(mysql.unsigned64(4294967295, 4294967295), "18446744073709551615")
+  assert_eq(mysql.unsigned64(2147483648, 0), "9223372036854775808")
+}
+
+fn test_dates_and_times_with_their_fractions() {
+  // A year below 1000, padded; a zero date; the column's digits.
+  let day = b([232, 3, 1, 2])
+  assert_eq(mysql.date_text(day, 0, 4, true, 0), "1000-01-02")
+  assert_eq(mysql.date_text(b([231, 3, 1, 2]), 0, 4, true, 0), "0999-01-02")
+  assert_eq(mysql.date_text(day, 0, 0, false, 3), "0000-00-00 00:00:00.000")
+  assert_eq(mysql.time_text(day, 0, 0, 2), "00:00:00.00")
+  assert_eq(mysql.fraction(5, 6, true), ".000005")
+  assert_eq(mysql.fraction(5, 39, true), ".000005")
+  assert_eq(mysql.fraction(0, 39, false), "")
+}
+
+// ------------------------------------------------------------ packets
+
+fn test_ok_and_eof_packets() {
+  // OK: 1 row changed, insert id 300 (0xFC + 2 bytes), status 2.
+  let ok = mysql.ok_packet(b([0, 1, 252, 44, 1, 2, 0, 0, 0]))
+  assert_eq(ok.affected, 1)
+  assert_eq(ok.insert_id, 300)
+  assert_eq(ok.status, 2)
+
+  // An old EOF: 0xFE, warnings, status.
+  let eof = mysql.ok_packet(b([254, 0, 0, 8, 0]))
+  assert_eq(eof.affected, 0)
+  assert_eq(eof.status, 8)
+}
+
+fn test_server_errors_by_number() {
+  let kinds = [
+    ["1062", "23000", "Conflict"],
+    ["1213", "40001", "Conflict"],
+    ["1045", "28000", "Unauthorized"],
+    ["1142", "42000", "Forbidden"],
+    ["1146", "42S02", "NotFound"],
+    ["1290", "HY000", "Unavailable"],
+    ["1406", "22001", "Invalid"],
+    ["1048", "23000", "Invalid"],
+    ["1064", "42000", "Failed"],
+  ]
+  for k in kinds {
+    let n = k[0].to_int() ?? 0
+    let p = b([255, n & 255, n >> 8, 35]) + k[1].to_bytes() + "it went wrong".to_bytes()
+    let e = mysql.server_error(p)
+    assert_eq(mysql.kind_text(e.kind), k[2])
+    assert_eq(e.message, "mysql: it went wrong [{n}]")
+  }
+
+  // Without a SQLSTATE (before the login, old servers).
+  let early = mysql.server_error(b([255, 16, 4]) + "Too many connections".to_bytes())
+  assert_eq(early.message, "mysql: Too many connections [1040]")
+  assert_eq(early.fields["sqlstate"] ?? "?", "")
+}
+
+// ------------------------------------------------------------ logins
+
+fn test_clear_text_passwords_only_over_tls() -> ! {
+  let nonce = "abcdefghijklmnopqrst".to_bytes()
+  assert_eq(mysql.scramble("mysql_clear_password", "pw", nonce, true)?.hex(), "707700")
+  assert_eq(mysql.scramble("sha256_password", "pw", nonce, true)?.hex(), "707700")
+  assert_eq(mysql.scramble("sha256_password", "pw", nonce, false)?.hex(), "01")
+  assert_eq(mysql.scramble("mysql_native_password", "", nonce, false)?.len(), 0)
+
+  // A challenge longer than 20 bytes uses its first 20.
+  let long = "abcdefghijklmnopqrstuvwxyz".to_bytes()
+  assert_eq(mysql.scramble("mysql_native_password", "pw", long, false)?.hex(), mysql.scramble("mysql_native_password", "pw", nonce, false)?.hex())
+}
+
+// ------------------------------------------------------------ addresses
+
+fn test_addresses_and_their_parts() -> ! {
+  let c = mysql.parse_url("mariadb://ana%c3%a9:p%40ss@db.example:3307,[::1]:3308,replica/shop%20qc?ssl_ca=ca.pem&ssl_cert=c.pem&ssl_key=k.pem")?
+  assert_eq(c.user, "anaé")
+  assert_eq(c.password, "p@ss")
+  assert_eq(c.database, "shop qc")
+  assert_eq(c.host, "db.example")
+  assert_eq(c.port, 3307)
+  assert_eq(c.hosts[1].host, "::1")
+  assert_eq(c.hosts[1].port, 3308)
+  assert_eq(c.hosts[2].host, "replica")
+  assert_eq(c.hosts[2].port, 3306)
+  assert_eq(c.cert, "c.pem")
+  assert_eq(c.key, "k.pem")
+
+  // No host, no port, no database.
+  let bare = mysql.parse_url("mysql://ana@:3306")?
+  assert_eq(bare.host, "localhost")
+  assert_eq(bare.database, "")
+  let short = mysql.parse_url("mysql://ana@")?
+  assert_eq(short.host, "localhost")
+  assert_eq(short.port, 3306)
+}
+
+fn test_shards_hash_the_same_everywhere() {
+  // The postgres package's numbers: a key's database must never move
+  // between versions.
+  assert_eq(mysql.fnv32(""), 431477908)
+  assert_eq(mysql.fnv32("Montréal"), 1589840417)
+}

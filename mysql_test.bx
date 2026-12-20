@@ -1,0 +1,444 @@
+// Against a real MySQL or MariaDB: run with ./test.sh, which starts one
+// in Docker (testdata/init.sql makes its users and databases).
+
+import env
+import mysql
+import time
+
+// The test user: caching_sha2_password on MySQL, the native method on
+// MariaDB, with a password full of characters to escape.
+fn url() -> String {
+  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop"
+}
+
+fn tls() -> String {
+  "ssl_mode=require&ssl_ca=testdata/ca.pem"
+}
+
+fn mariadb() -> Bool {
+  (env.get("DB_IMAGE") ?? "").starts_with("mariadb")
+}
+
+fn failure(r: mysql.Conn!) -> Error {
+  match r {
+    ok(_) -> panic("it connected")
+    err(e) -> e
+  }
+}
+
+fn failed(r: Int!) -> Error {
+  match r {
+    ok(_) -> panic("it worked")
+    err(e) -> e
+  }
+}
+
+fn failed_rows(r: List[mysql.Row]!) -> Error {
+  match r {
+    ok(_) -> panic("it worked")
+    err(e) -> e
+  }
+}
+
+// ------------------------------------------------------------ logging in
+
+fn test_logging_in_over_tls() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let r = db.one("select current_user() as who, @@session.time_zone as zone", [])
+  assert((r.string("who") ?? "") == "caching_user@%", r.string("who") ?? "?")
+  assert_eq(r.string("zone") ?? "", "+00:00")
+  assert_eq(db.is_mariadb(), mariadb())
+  assert(db.server_version() != "", "no version")
+
+  // The connection really is encrypted.
+  let cipher = db.one("show session status like 'Ssl_cipher'", [])
+  assert((cipher.string("Value") ?? "") != "", "not encrypted")
+  db.close()
+}
+
+fn test_the_fast_login_and_the_full_one_without_tls() -> ! {
+  // Over TLS first: MySQL then remembers the password, and the next login
+  // without TLS is the fast one.
+  mysql.connect("{url()}?{tls()}").close()
+  let plain = mysql.connect("{url()}?ssl_mode=disable")
+  assert_eq(plain.one("select 1 as one", []).int("one") ?? 0, 1)
+  plain.close()
+}
+
+fn test_a_full_login_without_tls_needs_the_servers_key() -> ! {
+  if mariadb() {
+    return
+  }
+
+  // sha256_password always needs the whole password: refused without TLS
+  // or a key...
+  let sha = "mysql://sha256_user:sha256%20secret@127.0.0.1:53306/shop"
+  let e = failure(mysql.connect("{sha}?ssl_mode=disable"))
+  assert_eq(mysql.kind_text(e.kind), "Forbidden")
+  assert(e.message.contains("server_public_key"), e.message)
+
+  // ...and works with the key from a file, or asked from the server.
+  mysql.connect("{sha}?ssl_mode=disable&server_public_key=testdata/server_public_key.pem").close()
+  mysql.connect("{sha}?ssl_mode=disable&allow_public_key_retrieval=yes").close()
+  mysql.connect("{sha}?{tls()}").close()
+
+  // A key file that isn't there, or isn't a key.
+  let missing = failure(mysql.connect("{sha}?ssl_mode=disable&server_public_key=testdata/nothing.pem"))
+  assert(missing.message.contains("can't read server_public_key"), missing.message)
+  let wrong = failure(mysql.connect("{sha}?ssl_mode=disable&server_public_key=testdata/ca.pem"))
+  assert(wrong.message.contains("server_public_key"), wrong.message)
+}
+
+fn test_wrong_passwords_and_missing_databases() -> ! {
+  let e = failure(mysql.connect("mysql://caching_user:wrong@127.0.0.1:53306/shop?{tls()}"))
+  assert_eq(mysql.kind_text(e.kind), "Unauthorized")
+  assert_eq(e.fields["code"] ?? "", "1045")
+
+  let nowhere = failure(mysql.connect("mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/nowhere?{tls()}"))
+  assert_eq(mysql.kind_text(nowhere.kind), "Forbidden")
+}
+
+fn test_a_user_that_requires_tls() -> ! {
+  let tls_only = "mysql://tls_only:tls%20secret@127.0.0.1:53306/shop"
+  // Without TLS: MySQL wants the whole password, which BinX won't send
+  // in clear text; MariaDB refuses the login itself.
+  let plain = failure(mysql.connect("{tls_only}?ssl_mode=disable"))
+  assert_eq(mysql.kind_text(plain.kind), if mariadb() { "Unauthorized" } else { "Forbidden" })
+  mysql.connect("{tls_only}?{tls()}").close()
+
+  // An empty password, and no database.
+  mysql.connect("mysql://empty_user@127.0.0.1:53306?{tls()}").close()
+}
+
+fn test_certificates_are_checked() -> ! {
+  // The system's authorities don't know the test one.
+  let e = failure(mysql.connect("{url()}?ssl_mode=require"))
+  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  let stranger = failure(mysql.connect("{url()}?ssl_mode=require&ssl_ca=testdata/stranger-ca.pem"))
+  assert_eq(mysql.kind_text(stranger.kind), "Unavailable")
+
+  // With prefer too: a certificate that fails is refused, never skipped.
+  let prefer = failure(mysql.connect("{url()}?ssl_mode=prefer&ssl_ca=testdata/stranger-ca.pem"))
+  assert_eq(mysql.kind_text(prefer.kind), "Unavailable")
+}
+
+fn test_settings_sent_when_connecting() -> ! {
+  let db = mysql.connect("{url()}?{tls()}&time_zone=-05:00&collation=utf8mb4_unicode_ci&sql_mode=PIPES_AS_CONCAT&application_name=montreal&connection_attributes=team:billing,region:qc&connect_timeout=5&timeout=5000")
+  let r = db.one("select @@session.time_zone as zone, @@collation_connection as coll, 'a' || 'b' as joined", [])
+  assert_eq(r.string("zone") ?? "", "-05:00")
+  assert_eq(r.string("coll") ?? "", "utf8mb4_unicode_ci")
+  assert_eq(r.string("joined") ?? "", "ab")
+
+  // Attributes, where the server keeps them.
+  if not mariadb() {
+    let attrs = db.query("select attr_name, attr_value from performance_schema.session_account_connect_attrs where processlist_id = connection_id() order by attr_name", [])
+    var seen: List[String] = []
+    for a in attrs {
+      seen.push("{a.string("attr_name") ?? ""}={a.string("attr_value") ?? ""}")
+    }
+    let all = seen.join(" ")
+    assert(all.contains("program_name=montreal") and all.contains("team=billing") and all.contains("region=qc"), all)
+  }
+  db.close()
+
+  let bad = failure(mysql.connect("{url()}?connection_attributes=team"))
+  assert(bad.message.contains("name:value pairs"), bad.message)
+  let latin = failure(mysql.connect("{url()}?collation=latin1_swedish_ci"))
+  assert(latin.message.contains("utf8mb4"), latin.message)
+  let found = failure(mysql.connect("{url()}?client_found_rows=perhaps"))
+  assert(found.message.contains("client_found_rows"), found.message)
+}
+
+// ------------------------------------------------------------ queries
+
+fn test_queries_values_and_nulls() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  db.run("drop table if exists people; create table people (id int auto_increment primary key, name varchar(80) not null unique, city varchar(80), age int)")
+
+  let first = db.insert("insert into people (name, city, age) values (?, ?, ?)", ["Ana", "Montréal", "34"])
+  let second = db.insert("insert into people (name, city, age) values (?, ?, ?)", ["Bruno", none, none])
+  assert_eq(second, first + 1)
+
+  // A value is only ever a value.
+  db.insert("insert into people (name) values (?)", ["x'; drop table people; --"])
+  assert_eq(db.one("select count(*) as n from people", []).int("n") ?? 0, 3)
+
+  let rows = db.query("select name, city, age from people where id = ? or id = ? order by id", ["{first}", "{second}"])
+  assert_eq(rows.len(), 2)
+  assert_eq(rows[0].string("city") ?? "", "Montréal")
+  assert_eq(rows[1].string("city") ?? "none", "none")
+  assert_eq(rows[1].int("age") ?? -1, -1)
+
+  // Changed rows, and matched rows with client_found_rows.
+  assert_eq(db.exec("update people set city = ? where name = ?", ["Montréal", "Ana"]), 0)
+  let counting = mysql.connect("{url()}?{tls()}&client_found_rows=yes")
+  assert_eq(counting.exec("update people set city = ? where name = ?", ["Montréal", "Ana"]), 1)
+  counting.close()
+
+  // one(): none, or too many.
+  assert_eq(mysql.kind_text(failed_rows(db.query("select * from nowhere", [])).kind), "NotFound")
+  match db.one("select * from people where name = ?", ["Nobody"]) {
+    ok(_) -> panic("a row")
+    err(e) -> assert_eq(mysql.kind_text(e.kind), "NotFound")
+  }
+  match db.one("select * from people", []) {
+    ok(_) -> panic("one row")
+    err(e) -> assert_eq(mysql.kind_text(e.kind), "Conflict")
+  }
+
+  // run: several statements; a SELECT among them reads as text.
+  assert_eq(db.run("set @a = 1; select @a; update people set age = 1 where name = 'Ana'"), 1)
+
+  // A procedure's rows.
+  db.run("drop procedure if exists adults; create procedure adults() select name from people where age >= 1")
+  assert_eq(db.query("call adults()", []).len(), 1)
+
+  assert_eq(db.status(), "idle")
+  db.ping()
+  db.close()
+}
+
+fn test_every_type_round_trips() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  db.run("drop table if exists typed; create table typed (t tinyint, ut tinyint unsigned, s smallint, m mediumint, i int, b bigint, ub bigint unsigned, f float, d double, price decimal(10,2), yes boolean, bits bit(1), y year, day date, at datetime(6), ts timestamp(3) null, lasted time(6), city varchar(80), photo blob, doc json, mood enum('happy','sad'))")
+
+  db.exec("insert into typed values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ["-128", "255", "-32768", "-8388608", "-2147483648", "-9223372036854775808", "18446744073709551615", "1.5", "-3.25", "12345678.90", "1", none, "2026", "2026-12-20", "2026-12-20 09:05:07.123456", "2026-12-20 14:05:07.500", "-838:59:59", "Québec 🍁", "photo", "\{\"a\": 1}", "sad"])
+
+  // BIT can't come from text: b'1' is its literal.
+  db.run("update typed set bits = b'1'")
+
+  let r = db.one("select * from typed", [])
+  assert_eq(r.int("t") ?? 0, -128)
+  assert_eq(r.int("ut") ?? 0, 255)
+  assert_eq(r.int("s") ?? 0, -32768)
+  assert_eq(r.int("m") ?? 0, -8388608)
+  assert_eq(r.int("i") ?? 0, -2147483648)
+  assert_eq(r.string("b") ?? "", "-9223372036854775808")
+  assert_eq(r.string("ub") ?? "", "18446744073709551615")
+  assert_eq(r.float("f") ?? 0.0, 1.5)
+  assert_eq(r.float("d") ?? 0.0, -3.25)
+  assert_eq("{r.decimal("price") ?? panic("price")}", "12345678.90")
+  assert_eq(r.bool("yes") ?? false, true)
+  assert_eq(r.bool("bits") ?? false, true)
+  assert_eq(r.int("y") ?? 0, 2026)
+  assert_eq(r.string("day") ?? "", "2026-12-20")
+  assert_eq(r.string("at") ?? "", "2026-12-20 09:05:07.123456")
+  assert_eq(r.string("ts") ?? "", "2026-12-20 14:05:07.500")
+  assert_eq(r.string("lasted") ?? "", "-838:59:59.000000")
+  assert_eq(r.string("city") ?? "", "Québec 🍁")
+  assert_eq((r.bytes("photo") ?? panic("photo")).to_string() ?? "", "photo")
+  assert((r.string("doc") ?? "").contains("\"a\""), r.string("doc") ?? "")
+  assert_eq(r.string("mood") ?? "", "sad")
+
+  let at = r.timestamp("ts") ?? panic("ts")
+  assert_eq(at.hour(), 14)
+  let day = r.timestamp("day") ?? panic("day")
+  assert_eq(day.month(), 12)
+  db.close()
+}
+
+// test-panic: mysql: column "name" holds Ana, which isn't an Int
+fn test_reading_a_value_as_the_wrong_type_stops_the_program() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select 'Ana' as name", []).int("name")
+}
+
+// test-panic: mysql: no column "nmae" in this row (its columns: name)
+fn test_a_missing_column_stops_the_program() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select 'Ana' as name", []).string("nmae")
+}
+
+// test-panic: mysql: column "d" holds 0000-00-00, which isn't a date (MySQL's zero date isn't one)
+fn test_the_zero_date_isnt_a_date() -> ! {
+  let db = mysql.connect("{url()}?{tls()}&sql_mode=ALLOW_INVALID_DATES")
+  let _ = db.one("select cast('0000-00-00' as date) as d", []).timestamp("d")
+}
+
+// ------------------------------------------------------------ errors
+
+fn test_server_errors_have_kinds() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  db.run("drop table if exists unique_names; create table unique_names (name varchar(10) primary key, n int not null)")
+  db.exec("insert into unique_names values (?, ?)", ["Ana", "1"])
+
+  let dup = failed(db.exec("insert into unique_names values (?, ?)", ["Ana", "2"]))
+  assert_eq(mysql.kind_text(dup.kind), "Conflict")
+  assert_eq(dup.fields["code"] ?? "", "1062")
+  assert(dup.message.starts_with("mysql: Duplicate entry 'Ana'"), dup.message)
+
+  let long = failed(db.exec("insert into unique_names values (?, ?)", ["a name far too long", "2"]))
+  assert_eq(mysql.kind_text(long.kind), "Invalid")
+
+  let syntax = failed(db.run("selec 1"))
+  assert_eq(mysql.kind_text(syntax.kind), "Failed")
+  assert_eq(syntax.fields["code"] ?? "", "1064")
+
+  let missing = failed(db.exec("insert into nowhere values (1)", []))
+  assert_eq(mysql.kind_text(missing.kind), "NotFound")
+
+  // After a failure the connection still works.
+  assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
+  db.close()
+
+  // No permission.
+  let reader = mysql.connect("mysql://reader:reader%20secret@127.0.0.1:53306/shop?{tls()}")
+  assert_eq(mysql.kind_text(failed(reader.exec("delete from unique_names", [])).kind), "Forbidden")
+  reader.close()
+}
+
+// ------------------------------------------------------------ transactions
+
+fn test_transactions_commit_or_roll_back() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  db.run("drop table if exists accounts; create table accounts (id int primary key, cents int not null) engine=InnoDB")
+  db.exec("insert into accounts values (1, 100), (2, 0)", [])
+
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    assert_eq(tx.status(), "transaction")
+    tx.exec("update accounts set cents = cents - 30 where id = 1", [])
+    tx.exec("update accounts set cents = cents + 30 where id = 2", [])
+  })
+  assert_eq(db.one("select cents from accounts where id = 2", []).int("cents") ?? 0, 30)
+
+  // A failure inside rolls everything back, and comes out unchanged.
+  let e = failed(fail_inside(db))
+  assert_eq(e.message, "no more money")
+  assert_eq(db.one("select cents from accounts where id = 2", []).int("cents") ?? 0, 30)
+  assert_eq(db.status(), "idle")
+
+  // Isolation levels, by hand, and savepoints.
+  // The transaction's own level, as InnoDB reports it once it has read.
+  db.transaction_with("serializable", fn(tx: mysql.Conn) -> ! {
+    tx.query("select * from accounts", [])
+    let level = tx.one("select trx_isolation_level as level from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()", [])
+    assert_eq(level.string("level") ?? "", "SERIALIZABLE")
+  })
+  // The next one is back at the connection's level. (innodb_trx is a
+  // cache MySQL refreshes at most every 0.1 s: wait past it.)
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    tx.query("select * from accounts", [])
+    time.sleep(250)
+    let level = tx.one("select trx_isolation_level as level from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()", [])
+    assert_eq(level.string("level") ?? "", "REPEATABLE READ")
+  })
+  match db.transaction_with("whenever", fn(tx: mysql.Conn) -> ! {}) {
+    ok -> panic("a level that doesn't exist")
+    err(bad) -> assert(bad.message.contains("isolation level"), bad.message)
+  }
+
+  db.begin()
+  db.exec("update accounts set cents = 0 where id = 1", [])
+  db.savepoint("before`odd")
+  db.exec("update accounts set cents = 999 where id = 1", [])
+  db.rollback_to("before`odd")
+  db.release_savepoint("before`odd")
+  db.commit()
+  assert_eq(db.one("select cents from accounts where id = 1", []).int("cents") ?? -1, 0)
+
+  db.begin()
+  db.exec("delete from accounts", [])
+  db.rollback()
+  assert_eq(db.one("select count(*) as n from accounts", []).int("n") ?? 0, 2)
+  db.close()
+}
+
+fn fail_inside(db: mysql.Conn) -> Int! {
+  db.transaction(fn(tx: mysql.Conn) -> ! {
+    tx.exec("update accounts set cents = 0", [])
+    return Conflict("no more money")
+  })
+  0
+}
+
+// ------------------------------------------------------------ prepared statements
+
+fn test_prepared_statements() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  db.run("drop table if exists cities; create table cities (name varchar(40) primary key, population int)")
+
+  let add = db.prepare("insert into cities values (?, ?)")
+  for city in [["Montréal", "1762949"], ["Laval", "438366"], ["Gatineau", "291041"]] {
+    assert_eq(add.apply([city[0], city[1]]), 1)
+  }
+  add.release()
+
+  let find = db.prepare("select name from cities where population > ? order by name")
+  assert_eq(find.fetch(["400000"]).len(), 2)
+  assert_eq(find.fetch(["1000000"])[0].string("name") ?? "", "Montréal")
+  match find.fetch([]) {
+    ok(_) -> panic("no values")
+    err(e) -> assert(e.message.contains("takes 1 values, got 0"), e.message)
+  }
+  find.release()
+
+  match db.prepare("selec nothing") {
+    ok(_) -> panic("prepared")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1064")
+  }
+  db.close()
+}
+
+// ------------------------------------------------------------ more of the same, at the edges
+
+fn test_nulls_with_every_getter() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let r = db.one("select null as n", [])
+  assert_eq(r.float("n") ?? -1.0, -1.0)
+  assert_eq("{r.decimal("n") ?? "1".to_decimal() ?? panic("1")}", "1")
+  assert_eq((r.timestamp("n") ?? time.from_unix(0)).year(), 1970)
+  assert_eq((r.bytes("n") ?? "none".to_bytes()).to_string() ?? "", "none")
+
+  // run reads its rows in the text form, NULLs included.
+  assert_eq(db.run("select null, 1"), 0)
+  db.close()
+}
+
+// test-panic: mysql: column "b" holds 2, which isn't a Bool (0 or 1)
+fn test_a_bool_that_isnt_one() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select 2 as b", []).bool("b")
+}
+
+// test-panic: mysql: column "f" holds many, which isn't a Float
+fn test_a_float_that_isnt_one() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select 'many' as f", []).float("f")
+}
+
+// test-panic: mysql: column "d" holds lots, which isn't a Decimal
+fn test_a_decimal_that_isnt_one() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select 'lots' as d", []).decimal("d")
+}
+
+// test-panic: mysql: column "t" holds soon, which isn't a time BinX can read (YYYY-MM-DD HH:MM:SS, from 1677 to 2262)
+fn test_a_time_that_isnt_one() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select 'soon' as t", []).timestamp("t")
+}
+
+// test-panic: mysql: column "raw" holds 2 bytes that aren't UTF-8, which isn't text (read it with row.bytes)
+fn test_bytes_that_arent_text() -> ! {
+  let db = mysql.connect("{url()}?{tls()}")
+  let _ = db.one("select x'ff00' as raw", []).string("raw")
+}
+
+fn test_a_client_certificate() -> ! {
+  // A user created with REQUIRE X509: refused without a certificate.
+  let cert_user = "mysql://cert_user:cert%20secret@127.0.0.1:53306/shop?{tls()}"
+  assert_eq(mysql.kind_text(failure(mysql.connect(cert_user)).kind), "Unauthorized")
+  let db = mysql.connect(cert_user + "&ssl_cert=testdata/client.pem&ssl_key=testdata/client.key")
+  assert_eq(db.one("select current_user() as who", []).string("who") ?? "", "cert_user@%")
+  db.close()
+}
+
+fn test_a_full_login_with_the_servers_key() -> ! {
+  if mariadb() {
+    return
+  }
+  // Users that never logged in over TLS: MySQL has no cached password,
+  // so it asks for the whole one, sent encrypted with its RSA key.
+  mysql.connect("mysql://key_user:key%20secret@127.0.0.1:53306/shop?ssl_mode=disable&server_public_key=testdata/server_public_key.pem").close()
+  mysql.connect("mysql://fetch_user:fetch%20secret@127.0.0.1:53306/shop?ssl_mode=disable&allow_public_key_retrieval=yes").close()
+}

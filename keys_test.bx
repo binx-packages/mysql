@@ -1,0 +1,218 @@
+// MySQL's password logins that need TLS or the server's RSA key, against
+// pretend servers: they run on every server version's tests (MariaDB has
+// none of these methods). A real MySQL checks the same in mysql_test.bx.
+
+import fs
+import mysql
+import net
+import tls
+
+fn b(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("a byte out of range")
+}
+
+fn text(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+fn le16(n: Int) -> Bytes {
+  b([n & 255, (n >> 8) & 255])
+}
+
+fn le32(n: Int) -> Bytes {
+  b([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
+}
+
+fn frame(seq: Int, payload: Bytes) -> Bytes {
+  let n = payload.len()
+  b([n & 255, (n >> 8) & 255, (n >> 16) & 255, seq]) + payload
+}
+
+fn nonce() -> Bytes {
+  text("abcdefghijklmnopqrst")
+}
+
+// A greeting naming `plugin`, offering TLS or not.
+fn greeting(plugin: String, offer_tls: Bool) -> Bytes {
+  let caps = if offer_tls { 4294967295 } else { 4294967295 - 2048 }
+  b([10]) + text("8.4.0-pretend") + b([0]) + le32(7) + nonce().slice(0, 8) + b([0]) + le16(caps & 65535) + b([45]) + le16(2) + le16(caps >> 16) + b([21]) + b([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) + nonce().slice(8, 20) + b([0]) + text(plugin) + b([0])
+}
+
+fn ok_packet() -> Bytes {
+  b([0, 0, 0, 2, 0, 0, 0])
+}
+
+// Packets from a connection, plain or TLS: read through `more`.
+type Reader {
+  held: Bytes
+
+  fn next(self, more: fn() -> Bytes) -> Packet {
+    var buf = self.held
+    while buf.len() < 4 {
+      buf = buf + more()
+    }
+    let n = buf.byte(0) | (buf.byte(1) << 8) | (buf.byte(2) << 16)
+    while buf.len() < 4 + n {
+      buf = buf + more()
+    }
+    Packet(buf.slice(4, 4 + n), buf.byte(3), Reader(buf.slice(4 + n, buf.len())))
+  }
+}
+
+type Packet {
+  payload: Bytes
+  seq: Int
+  rest: Reader
+}
+
+fn empty() -> Reader {
+  Reader(text(""))
+}
+
+fn listen(port: Int) -> net.Listener {
+  net.listen(port) ?? panic("port {port} is taken")
+}
+
+fn url(port: Int) -> String {
+  "mysql://ana:secret@127.0.0.1:{port}/shop?ssl_mode=disable"
+}
+
+// ------------------------------------------------------------ without TLS: the server's key
+
+/*
+  A server that wants the whole password (caching_sha2_password's 4, or a
+  switch to sha256_password), checks it arrives encrypted (256 bytes for
+  a 2048-bit key: never the password itself), and lets the client in.
+  With `send_key`, it first answers the client's request for its key.
+*/
+fn keyed(l: net.Listener, switch_to_sha256: Bool, send_key: Bool) {
+  let c = l.accept() ?? panic("no client")
+  let more = fn() -> Bytes { c.read_bytes() ?? panic("the client left") }
+  let _ = c.write_bytes(frame(0, greeting(if switch_to_sha256 { "mysql_native_password" } else { "caching_sha2_password" }, false)))
+  let login = empty().next(more)
+  var r = login.rest
+  var seq = 2
+
+  if switch_to_sha256 {
+    let _ = c.write_bytes(frame(seq, b([254]) + text("sha256_password") + b([0]) + nonce() + b([0])))
+  } else {
+    let _ = c.write_bytes(frame(seq, b([1, 4])))
+  }
+  var got = r.next(more)
+  r = got.rest
+  seq = got.seq + 1
+
+  if send_key {
+    // The request for the key (2 for caching_sha2, 1 for sha256), then
+    // the key.
+    let _ = c.write_bytes(frame(seq, b([1]) + text(fs_read("testdata/rsa_public.pem"))))
+    got = r.next(more)
+    seq = got.seq + 1
+  }
+
+  if got.payload.len() != 256 or got.payload.hex().contains(text("secret").hex()) {
+    let _ = c.write_bytes(frame(seq, b([255]) + le16(1045) + text("#28000wrong")))
+  } else {
+    let _ = c.write_bytes(frame(seq, ok_packet()))
+    // `set names`, then whatever comes until the client quits.
+    while true {
+      let cmd = got.rest.next(more)
+      got = cmd
+      if cmd.payload.byte(0) == 1 {
+        break
+      }
+      let _ = c.write_bytes(frame(1, ok_packet()))
+    }
+  }
+  c.close()
+}
+
+fn fs_read(path: String) -> String {
+  fs.read(path) ?? panic("no {path}")
+}
+
+fn test_the_password_encrypted_with_a_key_file() -> ! {
+  let l = listen(23331)
+  spawn keyed(l, false, false)
+  mysql.connect(url(23331) + "&server_public_key=testdata/rsa_public.pem")?.close()
+
+  // sha256_password, switched to midway.
+  spawn keyed(l, true, false)
+  mysql.connect(url(23331) + "&server_public_key=testdata/rsa_public.pem")?.close()
+  l.close_listener()
+}
+
+fn test_the_password_encrypted_with_the_key_the_server_sends() -> ! {
+  let l = listen(23332)
+  spawn keyed(l, false, true)
+  mysql.connect(url(23332) + "&allow_public_key_retrieval=yes")?.close()
+  l.close_listener()
+}
+
+fn refused(l: net.Listener) {
+  let c = l.accept() ?? panic("no client")
+  let more = fn() -> Bytes { c.read_bytes() ?? panic("the client left") }
+  let _ = c.write_bytes(frame(0, greeting("caching_sha2_password", false)))
+  let _ = empty().next(more)
+  let _ = c.write_bytes(frame(2, b([1, 4])))
+  let _ = c.read_bytes()
+  c.close()
+}
+
+fn test_key_files_that_dont_work() -> ! {
+  let l = listen(23333)
+  spawn refused(l)
+  match mysql.connect(url(23333) + "&server_public_key=testdata/no-such-key.pem") {
+    ok(_) -> panic("connected")
+    err(e) -> assert(e.message.contains("can't read server_public_key testdata/no-such-key.pem"), e.message)
+  }
+  spawn refused(l)
+  match mysql.connect(url(23333) + "&server_public_key=testdata/ca.pem") {
+    ok(_) -> panic("connected")
+    err(e) -> assert(e.message.contains("server_public_key testdata/ca.pem: crypto.rsa_encrypt"), e.message)
+  }
+  l.close_listener()
+}
+
+// ------------------------------------------------------------ over TLS: the password itself
+
+// A server that upgrades to TLS, wants the whole password, and checks it.
+fn secure(l: tls.Listener) {
+  let tcp = l.tcp.accept() ?? panic("no client")
+  let _ = tcp.write_bytes(frame(0, greeting("caching_sha2_password", true)))
+
+  // The SSLRequest (32 bytes) in plain text, then TLS.
+  var plain = text("")
+  while plain.len() < 36 {
+    plain = plain + (tcp.read_bytes() ?? panic("no SSLRequest"))
+  }
+  let c = tls.wrap(tcp, l.config) ?? panic("no TLS")
+  let more = fn() -> Bytes { c.read_bytes() ?? panic("the client left") }
+
+  let login = empty().next(more)
+  let _ = c.write_bytes(frame(login.seq + 1, b([1, 4])))
+  let pw = login.rest.next(more)
+  if pw.payload.hex() != (text("secret") + b([0])).hex() {
+    let _ = c.write_bytes(frame(pw.seq + 1, b([255]) + le16(1045) + text("#28000wrong")))
+    c.close()
+    return
+  }
+  let _ = c.write_bytes(frame(pw.seq + 1, ok_packet()))
+  var r = pw.rest
+  while true {
+    let cmd = r.next(more)
+    r = cmd.rest
+    if cmd.payload.byte(0) == 1 {
+      break
+    }
+    let _ = c.write_bytes(frame(1, ok_packet()))
+  }
+  c.close()
+}
+
+fn test_the_password_itself_over_tls() -> ! {
+  let l = tls.listen(23334, "testdata/server.pem", "testdata/server.key")?
+  spawn secure(l)
+  mysql.connect("mysql://ana:secret@localhost:23334/shop?ssl_mode=require&ssl_ca=testdata/ca.pem")?.close()
+  l.close_listener()
+}

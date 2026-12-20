@@ -1,0 +1,67 @@
+// Quebec cities in MySQL or MariaDB: a table, a transaction, and a pool
+// shared by several processes.
+//
+//   cd examples && DATABASE_URL=mysql://user:password@localhost:3306/shop binx run cities.bx
+
+import env
+import mysql
+
+fn main() {
+  let url = env.get("DATABASE_URL") ?? "mysql://root@localhost:3306/shop"
+
+  match tour(url) {
+    ok -> print("done")
+    err(e) -> print(e.message)
+  }
+}
+
+fn tour(url: String) -> ! {
+  // ------------------------------------------------ one connection
+
+  let db = mysql.connect(url)
+  print(if db.is_mariadb() { "MariaDB" } else { "MySQL" })
+
+  db.run("create table if not exists quebec_cities (id int auto_increment primary key, name varchar(80) unique, population int, founded date)")
+
+  // All three rows go in, or none does.
+  db.transaction(fn(tx) -> ! {
+    let rows = [["Montréal", "1762949", "1642-05-17"], ["Québec", "549459", "1608-07-03"], ["Laval", "438366", "1965-08-06"]]
+
+    for city in rows {
+      tx.exec("insert into quebec_cities (name, population, founded) values (?, ?, ?) on duplicate key update population = values(population)", [city[0], city[1], city[2]])
+    }
+  })
+
+  // Values travel apart from the SQL: this name is only ever a name.
+  db.exec("delete from quebec_cities where name = ?", ["x'; drop table cities; --"])
+
+  // ------------------------------------------------ a pool
+
+  // Ten processes share three connections; each call borrows one.
+  let pool = mysql.pool(url, 3)
+  let done: Channel[String] = channel()
+
+  for min in [100000, 200000, 300000, 400000, 500000, 600000, 700000, 800000, 900000, 1000000] {
+    spawn count_above(pool, min, done)
+  }
+  for _ in 0..10 {
+    print(done.receive() ?? "?")
+  }
+
+  // ------------------------------------------------ reading back
+
+  let biggest = db.one("select name, population, founded from quebec_cities order by population desc limit 1", [])
+  print("biggest: {biggest.string("name") ?? "?"}, {biggest.int("population") ?? 0} people")
+
+  pool.close()
+  db.close()
+}
+
+fn count_above(pool: mysql.Conn, min: Int, done: Channel[String]) {
+  let line = match pool.one("select count(*) as n from quebec_cities where population > ?", ["{min}"]) {
+    ok(row) -> "more than {min}: {row.int("n") ?? 0}"
+    err(e) -> e.message
+  }
+
+  done.send(line)
+}

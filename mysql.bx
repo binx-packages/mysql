@@ -1,0 +1,2421 @@
+/*
+  mysql: a MySQL and MariaDB client, written in BinX.
+
+    import mysql
+
+    fn main() -> ! {
+      let db = mysql.connect("mysql://binx:secret@localhost:3306/shop")?
+
+      for row in db.query("select id, name from users where city = ?", ["Montreal"])? {
+        print("{row.int("id") ?? 0}: {row.string("name") ?? "?"}")
+      }
+
+      db.close()
+    }
+
+  Values always travel apart from the SQL (each `?` is sent on its own, in
+  a prepared statement), so they can never change what a query does: no
+  SQL injection. TLS certificates are always checked. A connection serves
+  one process at a time; `mysql.pool` gives a connection that many
+  processes share, borrowing a real one for each call. The API is the
+  `postgres` package's, so code reads the same with either database.
+
+  The file reads top to bottom:
+
+    types            what a connection, a row and a statement hold
+    connecting       addresses, TLS, logging in (every MySQL and MariaDB method)
+    queries          query, one, exec, insert, run
+    transactions     begin, commit, rollback, savepoints, transaction(...)
+    statements       prepare once, run many times
+    cancelling       time limits, and stopping a statement that runs
+    tracing          OpenTelemetry's names for each statement
+    the pool         one process lending connections to many
+    shards           rows spread over databases by a key
+    rows             reading columns as BinX values
+    server errors    from an error number to a BinX failure kind
+    the wire         MySQL's packets, byte by byte
+    addresses        mysql://user:password@host:port/database?...
+*/
+
+import crypto
+import fs
+import math
+import net
+import process
+import time
+import tls
+
+// ================================================================ types
+
+// How a connection reaches the server: plain TCP, TLS, or through a pool
+// (a process that lends real connections: see `pool`).
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  Pooled(box: Channel[Ask])
+
+  // Sends `data`, or fails: the connection is broken.
+  fn send(self, data: Bytes) -> ! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = c.write_bytes(data)
+      Secure(c) -> sent = c.write_bytes(data)
+      Pooled(_) -> {}
+    }
+    if not sent {
+      return Unavailable("mysql: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Pooled(_) -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection.
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none)
+  // passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+
+    if deadline > 0 {
+      // At least 1 ms: a deadline just passed still gets its error.
+      let left = if deadline - time.now_ms() > 1 { deadline - time.now_ms() } else { 1 }
+      match self {
+        Plain(c) -> got = c.read_bytes_within(left) catch late { return timed_out() }
+        Secure(c) -> got = c.read_bytes_within(left) catch late { return timed_out() }
+        Pooled(_) -> {}
+      }
+      return got
+    }
+
+    match self {
+      Plain(c) -> got = c.read_bytes()
+      Secure(c) -> got = c.read_bytes()
+      Pooled(_) -> {}
+    }
+    got
+  }
+}
+
+private fn timed_out() -> Bytes?! {
+  Unavailable("mysql: no answer in time: the statement was stopped, and this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+}
+
+// An open connection to a database.
+type Conn {
+  link: Link
+  cfg: Config
+
+  // The server's number for this connection (what KILL QUERY names), and
+  // its version ("8.4.3", "11.4.4-MariaDB").
+  id: Int
+  version: String
+
+  // Lent by a pool: its number there, and the pool's mailbox to give it
+  // back to. -1 and none for a connection of its own.
+  lent: Int
+  home: Channel[Ask]?
+
+  // Who hears about each statement (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // The server's version, as it says it: "8.4.3", "11.4.4-MariaDB".
+  fn server_version(self) -> String {
+    self.version
+  }
+
+  // True on MariaDB, false on MySQL.
+  fn is_mariadb(self) -> Bool {
+    self.version.contains("MariaDB")
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it, the statement is stopped on
+  // the server (KILL QUERY) and the call fails with Unavailable.
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = if ms > 0 { ms } else { 0 }
+    c
+  }
+
+  // Closes the connection, telling the server. Closing a pool closes every
+  // connection it holds; closing a connection borrowed from a pool gives it
+  // back instead (see `acquire`).
+  fn close(self) {
+    match self.home {
+      some(box) -> {
+        give_back(self, box)
+        return
+      }
+      none -> {}
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(Shut)
+      _ -> {
+        // COM_QUIT, so the server doesn't count an aborted connection.
+        self.link.send(packet(0, octets([1]))) catch gone {}
+        self.link.shut()
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- queries
+
+  // Runs one statement with its values (each `?`; none is NULL) and gives
+  // its rows.
+  fn query(self, sql: String, params: List[String?]) -> List[Row]! {
+    self.execute(sql, params)?.rows
+  }
+
+  // Runs one statement and gives its only row: NotFound when it gives none,
+  // Conflict when it gives more than one.
+  fn one(self, sql: String, params: List[String?]) -> Row! {
+    let rows = self.query(sql, params)?
+
+    if rows.len() == 0 {
+      return NotFound("mysql: the query gave no row")
+    }
+    if rows.len() > 1 {
+      return Conflict("mysql: the query gave {rows.len()} rows, and one was expected")
+    }
+
+    rows[0]
+  }
+
+  // Runs one statement with its values and gives how many rows it changed
+  // (inserted, updated or deleted).
+  fn exec(self, sql: String, params: List[String?]) -> Int! {
+    self.execute(sql, params)?.affected
+  }
+
+  // Runs an INSERT and gives the AUTO_INCREMENT id it made (the first one,
+  // for several rows; 0 for a table without one).
+  fn insert(self, sql: String, params: List[String?]) -> Int! {
+    self.execute(sql, params)?.insert_id
+  }
+
+  /*
+    Runs SQL without values: one statement or several, separated by `;`
+    (migrations, settings), and gives how many rows the last one changed.
+    Never put values in this SQL: use query or exec, which send them apart.
+  */
+  fn run(self, sql: String) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let n = c.run(sql) catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back(c, box)
+        return n
+      }
+      _ -> {}
+    }
+
+    let t = trace_start(self, sql)
+    let out = command(self, octets([3]) + sql.to_bytes(), false) catch e {
+      trace_failed(self, t, e)
+      return e
+    }
+    trace_done(self, t, -1)
+    out.affected
+  }
+
+  // A statement with its values, prepared, run and freed: values never go
+  // into the SQL's text.
+  fn execute(self, sql: String, params: List[String?]) -> Outcome! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let out = c.execute(sql, params) catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back(c, box)
+        return out
+      }
+      _ -> {}
+    }
+
+    let t = trace_start(self, sql)
+    let out = execute_now(self, sql, params) catch e {
+      trace_failed(self, t, e)
+      return e
+    }
+    trace_done(self, t, out.rows.len())
+    out
+  }
+
+  // ---------------------------------------------------------------- transactions
+
+  // Starts a transaction: what it does is seen by others only after `commit`,
+  // and `rollback` undoes it all.
+  fn begin(self) -> ! {
+    self.run("start transaction")?
+  }
+
+  fn commit(self) -> ! {
+    self.run("commit")?
+  }
+
+  fn rollback(self) -> ! {
+    self.run("rollback")?
+  }
+
+  // A point inside a transaction to roll back to, without undoing all of it.
+  fn savepoint(self, name: String) -> ! {
+    self.run("savepoint {identifier(name)}")?
+  }
+
+  fn rollback_to(self, name: String) -> ! {
+    self.run("rollback to savepoint {identifier(name)}")?
+  }
+
+  fn release_savepoint(self, name: String) -> ! {
+    self.run("release savepoint {identifier(name)}")?
+  }
+
+  // Runs `work` in a transaction: committed if it succeeds, rolled back if
+  // it fails (and the failure is given back). On a pool, one connection
+  // serves the whole of it.
+  fn transaction(self, work: fn(Conn) -> !) -> ! {
+    self.transaction_with("", work)
+  }
+
+  // `transaction` at an isolation level: "read uncommitted", "read
+  // committed", "repeatable read" (MySQL's default) or "serializable". A
+  // deadlock fails with Conflict (error 1213): run it again.
+  fn transaction_with(self, isolation: String, work: fn(Conn) -> !) -> ! {
+    if isolation != "" and not has_text(["read uncommitted", "read committed", "repeatable read", "serializable"], isolation) {
+      return Invalid("mysql: the isolation level is \"read uncommitted\", \"read committed\", \"repeatable read\" or \"serializable\", not \"{isolation}\"")
+    }
+
+    // A transaction needs one connection from start to end.
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        c.transaction_with(isolation, work) catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back(c, box)
+        return
+      }
+      _ -> {}
+    }
+
+    if isolation != "" {
+      // For the next transaction only.
+      self.run("set transaction isolation level {isolation}")?
+    }
+    self.run("start transaction")?
+
+    work(self) catch e {
+      // Undo, then fail with the same error. If even the rollback can't
+      // reach the server, the server undoes it when the connection drops.
+      self.run("rollback") catch ignored {}
+      return e
+    }
+
+    self.run("commit")?
+  }
+
+  // Where the connection stands: "idle", or "transaction" (inside one).
+  fn status(self) -> String! {
+    match self.link {
+      Pooled(_) -> return "idle"
+      _ -> {}
+    }
+
+    // COM_PING answers with an OK that carries the server's status.
+    let out = command(self, octets([14]), false)?
+    if out.status & 1 != 0 { "transaction" } else { "idle" }
+  }
+
+  // Asks the server whether it's there.
+  fn ping(self) -> ! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        c.ping() catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back(c, box)
+        return
+      }
+      _ -> {}
+    }
+    command(self, octets([14]), false)?
+  }
+
+  // ---------------------------------------------------------------- statements
+
+  // Prepares `sql` once on the server, to run it many times with different
+  // values. A statement belongs to its connection: on a pool, prepare it on
+  // `db.acquire()`.
+  fn prepare(self, sql: String) -> Statement! {
+    match self.link {
+      Pooled(_) -> return Invalid("mysql: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
+      _ -> {}
+    }
+    prepare_now(self, sql)
+  }
+
+  // ---------------------------------------------------------------- cancelling
+
+  /*
+    Stops the statement this connection is running (KILL QUERY, from a
+    connection of its own): that statement fails with Failed (error 1317,
+    "query execution was interrupted"), and the connection stays usable.
+    Call it from another process; a pool's connection: on `db.acquire()`.
+  */
+  fn cancel(self) -> ! {
+    match self.link {
+      Pooled(_) -> return Invalid("mysql: a pool runs statements on many connections: cancel one taken with db.acquire()")
+      _ -> {}
+    }
+    kill_query(self)
+  }
+
+  // ---------------------------------------------------------------- tracing
+
+  // A copy of the connection (or pool) whose statements are reported to
+  // `start` and `end`.
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  // ---------------------------------------------------------------- the pool's side
+
+  // Takes a connection of the pool for yourself: for a prepared statement, a
+  // cancel, or several calls in a row on one connection. Give it back with
+  // `close()`.
+  fn acquire(self) -> Conn! {
+    match self.link {
+      Pooled(box) -> borrow_for(self, box)
+      _ -> Invalid("mysql: acquire takes a connection from a pool (mysql.pool)")
+    }
+  }
+
+}
+
+private fn execute_now(conn: Conn, sql: String, params: List[String?]) -> Outcome! {
+  let st = prepare_now(conn, sql)?
+  let out = run_now(st, params) catch e {
+    // Freed even after a failure, unless the connection is gone.
+    match e.fields["broken"] {
+      some(_) -> {}
+      none -> free(st)
+    }
+    return e
+  }
+  free(st)
+  out
+}
+
+// Sends one command and reads its whole answer: the rows of its first
+// result (text, or the binary form of a prepared statement), and what
+// the last result changed.
+private fn command(conn: Conn, body: Bytes, binary: Bool) -> Outcome! {
+  conn.link.send(packet(0, body))?
+  answer(conn, binary)
+}
+
+// Reads the answer to a command: result sets, then OK, or an error.
+private fn answer(conn: Conn, binary: Bool) -> Outcome! {
+  let deadline = after(conn.cfg.timeout)
+  var buf = empty()
+  var at = 0
+  var rows: List[Row] = []
+  var taken = false
+  var affected = 0
+  var insert_id = 0
+  var status = 0
+
+  while true {
+    let first = read_from(conn, buf, at, deadline)?
+    buf = first.buf
+    at = first.at
+    let p = first.payload
+
+    if p.byte(0) == 255 {
+      return server_error(p)
+    }
+
+    if p.byte(0) == 0 {
+      let ok = ok_packet(p)
+      affected = ok.affected
+      insert_id = ok.insert_id
+      status = ok.status
+    } else {
+      // A result set: its columns, then rows until an OK (0xFE).
+      let count = lenenc(p, 0).value
+      var cols: List[Column] = []
+      for i in 0..count {
+        let c = read_from(conn, buf, at, deadline)?
+        buf = c.buf
+        at = c.at
+        cols.push(column_of(c.payload))
+      }
+
+      var names: List[String] = []
+      var index: Map[String, Int] = {}
+      for i in 0..cols.len() {
+        names.push(cols[i].name)
+        index[cols[i].name] = i
+      }
+
+      var these: List[Row] = []
+      while true {
+        let r = read_from(conn, buf, at, deadline)?
+        buf = r.buf
+        at = r.at
+        let q = r.payload
+
+        if q.byte(0) == 254 and q.len() < 16777215 {
+          let ok = ok_packet(q)
+          status = ok.status
+          break
+        }
+        if q.byte(0) == 255 {
+          return server_error(q)
+        }
+
+        let values = if binary { binary_row(q, cols) } else { text_row(q, cols.len()) }
+        these.push(Row(names, index, cols, values))
+      }
+
+      // The first result's rows are the answer (a procedure's CALL ends
+      // with one more result, the OK).
+      if not taken {
+        rows = these
+        taken = true
+      }
+    }
+
+    // More results follow (several statements, a procedure).
+    if status & 8 == 0 {
+      break
+    }
+  }
+
+  Outcome(rows, affected, insert_id, status)
+}
+
+// The next whole packet, from position `at` of the bytes in `buf`.
+private fn read_from(conn: Conn, buf: Bytes, at: Int, deadline: Int) -> Read! {
+  read_packet(conn.link, buf, at, deadline) catch e {
+    // A late answer: stop the statement on the server, then let the
+    // connection go (its answer must never be read as the next one's).
+    match e.fields["timeout"] {
+      some(_) -> {
+        kill_query(conn) catch ignored {}
+        conn.link.shut()
+      }
+      none -> {}
+    }
+    return e
+  }
+}
+
+private fn prepare_now(conn: Conn, sql: String) -> Statement! {
+  // COM_STMT_PREPARE: the statement's number, then a description of each
+  // value it takes and each column it gives.
+  conn.link.send(packet(0, octets([22]) + sql.to_bytes()))?
+  let deadline = after(conn.cfg.timeout)
+
+  let first = read_from(conn, empty(), 0, deadline)?
+  var buf = first.buf
+  var at = first.at
+  let p = first.payload
+  if p.byte(0) == 255 {
+    return server_error(p)
+  }
+
+  let id = p.uint32_le(1)
+  let ncols = p.uint16_le(5)
+  let nparams = p.uint16_le(7)
+
+  for i in 0..nparams {
+    let d = read_from(conn, buf, at, deadline)?
+    buf = d.buf
+    at = d.at
+  }
+  var cols: List[Column] = []
+  for i in 0..ncols {
+    let d = read_from(conn, buf, at, deadline)?
+    buf = d.buf
+    at = d.at
+    cols.push(column_of(d.payload))
+  }
+
+  Statement(conn, id, sql, nparams, cols)
+}
+
+private fn kill_query(conn: Conn) -> ! {
+  var cfg = conn.cfg
+  cfg.timeout = 5000
+  let other = cfg.open_one()?
+  other.run("kill query {conn.id}") catch e {
+    other.close()
+    return e
+  }
+  other.close()
+}
+
+// Tells the tracer a statement starts; gives its token ("" without one).
+private fn trace_start(conn: Conn, sql: String) -> String {
+  match conn.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      start([
+        "db.system.name", if conn.is_mariadb() { "mariadb" } else { "mysql" },
+        "db.namespace", conn.cfg.database,
+        "db.operation.name", operation_of(sql),
+        "db.query.text", sql,
+        "server.address", conn.cfg.host,
+        "server.port", "{conn.cfg.port}",
+      ])
+    }
+  }
+}
+
+// The statement ended well: with `rows` rows, or -1 for a statement that
+// gives none.
+private fn trace_done(conn: Conn, token: String, rows: Int) {
+  match conn.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      end(token, if rows >= 0 { ["db.response.returned_rows", "{rows}"] } else { [] })
+    }
+  }
+}
+
+private fn trace_failed(conn: Conn, token: String, e: Error) {
+  match conn.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      match e.fields["code"] {
+        some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", e.message])
+        none -> end(token, ["error.type", kind_text(e.kind), "error.message", e.message])
+      }
+    }
+  }
+}
+
+// After a failure: a connection the failure broke goes back to be
+// closed; any other is given back as usual.
+private fn give_back_after(conn: Conn, box: Channel[Ask], e: Error) {
+  match e.fields["broken"] {
+    some(_) -> box.send(Give(conn.lent, false))
+    none -> give_back(conn, box)
+  }
+}
+
+// Borrows a connection for `db`'s work: it reports to `db`'s tracer.
+private fn borrow_for(conn: Conn, box: Channel[Ask]) -> Conn! {
+  var c = borrow(box)?
+  c.tracer = conn.tracer
+  c.cfg.timeout = conn.cfg.timeout
+  c
+}
+
+// Gives a borrowed connection back: idle again if it's healthy (after
+// rolling back a transaction left open), closed if it's broken.
+private fn give_back(conn: Conn, box: Channel[Ask]) {
+  // Without its tracer: rolling back for the pool isn't your statement.
+  let mine = Conn(conn.link, conn.cfg, conn.id, conn.version, -1, none, none)
+
+  let state = mine.status() catch broken { "broken" }
+  var healthy = state == "idle"
+
+  if state == "transaction" {
+    healthy = (mine.run("rollback") catch failed { -1 }) >= 0
+  }
+
+  box.send(Give(conn.lent, healthy))
+}
+
+// What a statement gave: its first result's rows, and what it changed.
+type Outcome {
+  rows: List[Row]
+  affected: Int
+  insert_id: Int
+  status: Int
+}
+
+// A whole packet, its sequence number, and where the next one starts in
+// the bytes read so far.
+type Read {
+  payload: Bytes
+  seq: Int
+  buf: Bytes
+  at: Int
+}
+
+// A column of a result: its name, MySQL type, flags and character set
+// (63 is binary: BLOB, BINARY, VARBINARY).
+type Column {
+  name: String
+  kind: Int
+  flags: Int
+  charset: Int
+  decimals: Int
+}
+
+// A statement prepared once on the server, to run many times.
+type Statement {
+  db: Conn
+  id: Int
+  sql: String
+
+  // How many values it takes (each `?`), and the columns it gives.
+  params: Int
+  cols: List[Column]
+
+  // Runs the statement with these values, and gives its rows.
+  fn fetch(self, params: List[String?]) -> List[Row]! {
+    run_statement(self, params)?.rows
+  }
+
+  // Runs the statement with these values, and gives how many rows it changed.
+  fn apply(self, params: List[String?]) -> Int! {
+    run_statement(self, params)?.affected
+  }
+
+  // Frees the statement on the server. (COM_STMT_CLOSE has no answer.)
+  fn release(self) -> ! {
+    self.db.link.send(packet(0, octets([25]) + int32le(self.id)))?
+  }
+
+}
+
+private fn run_statement(st: Statement, params: List[String?]) -> Outcome! {
+  let t = trace_start(st.db, st.sql)
+  let out = run_now(st, params) catch e {
+    trace_failed(st.db, t, e)
+    return e
+  }
+  trace_done(st.db, t, out.rows.len())
+  out
+}
+
+private fn run_now(st: Statement, params: List[String?]) -> Outcome! {
+  if params.len() != st.params {
+    return Invalid("mysql: this statement takes {st.params} values, got {params.len()}")
+  }
+
+  // COM_STMT_EXECUTE: no cursor, once; then which values are NULL, their
+  // types (all text: the server converts each to its column's type), and
+  // the values.
+  var body = octets([23]) + int32le(st.id) + octets([0]) + int32le(1)
+  if st.params > 0 {
+    var nulls: List[Int] = []
+    for i in 0..(st.params + 7) / 8 {
+      nulls.push(0)
+    }
+    var values = empty()
+    var types = empty()
+    for i in 0..params.len() {
+      types = types + octets([253, 0])
+      match params[i] {
+        none -> nulls[i / 8] = nulls[i / 8] | (1 << (i % 8))
+        some(v) -> values = values + lenenc_bytes(v.to_bytes())
+      }
+    }
+    body = body + octets(nulls) + octets([1]) + types + values
+  }
+
+  command(st.db, body, true)
+}
+
+private fn free(st: Statement) {
+  st.release() catch gone {}
+}
+
+// ================================================================ connecting
+
+/*
+  Connects to the database at `url`:
+
+    mysql://user:password@host:port/database?ssl_mode=require&connect_timeout=5
+
+  and logs in with whatever method the server asks for:
+  caching_sha2_password (MySQL 8's default), mysql_native_password
+  (MariaDB's and older MySQL's), sha256_password, and
+  mysql_clear_password over TLS only.
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url)?.open()
+}
+
+// Everything an address says.
+type Config {
+  host: String
+  port: Int
+  user: String
+
+  // Never written out: `dump(cfg)` and logs show [hidden].
+  #[Sensitive]
+  password: String
+
+  database: String
+
+  // TLS: "prefer" (when the server offers it), "require" or "disable";
+  // the authorities to trust ("" for the system's), and a client
+  // certificate and key for servers that ask for one.
+  ssl: String
+  ca: String
+  cert: String
+  key: String
+
+  // The server's RSA public key (a PEM file), to send a password safely
+  // without TLS; or permission to ask the server for it (open to a
+  // man in the middle, so off unless asked).
+  public_key: String
+  fetch_key: Bool
+
+  // Sent as the connection's program_name, with your own attributes in
+  // pairs (performance_schema.session_connect_attrs shows them).
+  application: String
+  attrs: List[String]
+
+  // client_found_rows=yes: an UPDATE counts the rows it matched, even
+  // those it left as they were (as Go's clientFoundRows).
+  found_rows: Bool
+
+  // Set at every connection: the time zone ("+00:00", so a TIMESTAMP
+  // reads as the moment it holds), the collation (one of utf8mb4's: BinX
+  // text is UTF-8), and the SQL mode ("" keeps the server's).
+  zone: String
+  collation: String
+  sql_mode: String
+
+  // Time limits in milliseconds; 0 waits as long as it takes.
+  connect_timeout: Int      // reaching the server and logging in
+  timeout: Int              // how long BinX waits for each answer
+
+  // Every server in the address (host1:3306,host2:3306), tried in order;
+  // the first is also `host` and `port`.
+  hosts: List[Place]
+
+  // Which server will do: any, read-write, read-only, primary, standby or
+  // prefer-standby (as PostgreSQL's target_session_attrs).
+  session: String
+
+  // load_balance_hosts=random: the servers in a random order.
+  balance: Bool
+
+  /*
+    A connection to the first server in the address that answers and is of
+    the kind asked for. Tried in order (or in a random one with
+    load_balance_hosts=random); with prefer-standby, read-only servers
+    first, then any.
+  */
+  fn open(self) -> Conn! {
+    if self.hosts.len() <= 1 and self.session == "any" {
+      return self.open_one()
+    }
+
+    var order = self.hosts
+    if self.balance {
+      order = shuffled(order)
+    }
+    let passes = if self.session == "prefer-standby" { ["standby", "any"] } else { [self.session] }
+
+    var why = ""
+    for want in passes {
+      for p in order {
+        var c = self
+        c.host = p.host
+        c.port = p.port
+
+        let conn = c.open_one() catch e {
+          why = e.message
+          continue
+        }
+        if server_is(conn, want) {
+          return conn
+        }
+        conn.close()
+        why = "mysql: {p.host}:{p.port} isn't {kind_name(want)}"
+      }
+    }
+
+    Unavailable("mysql: no server in the address will do (target_session_attrs={self.session}): {why}")
+  }
+
+  // One server: `host` and `port`.
+  fn open_one(self) -> Conn! {
+    let deadline = after(self.connect_timeout)
+    let tcp = self.reach()?
+    let plain = Plain(tcp)
+
+    // The server speaks first: its greeting.
+    let hello = read_packet(plain, empty(), 0, deadline) catch e {
+      plain.shut()
+      return e
+    }
+    let g = hello.payload
+    if g.byte(0) == 255 {
+      plain.shut()
+      return server_error(g)
+    }
+    if g.byte(0) != 10 {
+      plain.shut()
+      return Unavailable("mysql: the server at {self.host}:{self.port} doesn't speak MySQL's protocol (version 10)")
+    }
+
+    let greeting = greeting_of(g)
+    var link = plain
+    var seq = 1
+
+    // TLS, when the server offers it (or it's required).
+    let offered = greeting.caps & CLIENT_SSL != 0
+    if self.ssl == "require" and not offered {
+      plain.shut()
+      return Unavailable("mysql: the server at {self.host}:{self.port} doesn't accept TLS, and ssl_mode=require asks for it")
+    }
+    if offered and self.ssl != "disable" {
+      // SSLRequest: the first 32 bytes of the login, then the handshake.
+      plain.send(packet(seq, login_head(self, CLIENT_SSL)))?
+      seq += 1
+      let secured = self.secure(tcp) catch e {
+        plain.shut()
+        return e
+      }
+      link = Secure(secured)
+    }
+    let encrypted = match link {
+      Secure(_) -> true
+      _ -> false
+    }
+
+    // The login: who, which database, and the answer to the greeting's
+    // challenge for the method the server named.
+    let plugin = if greeting.plugin == "" { "mysql_native_password" } else { greeting.plugin }
+    let reply = scramble(plugin, self.password, greeting.nonce, encrypted) catch e {
+      link.shut()
+      return e
+    }
+    var body = login_head(self, if encrypted { CLIENT_SSL } else { 0 })
+    body = body + cstr(self.user) + lenenc_bytes(reply)
+    if self.database != "" {
+      body = body + cstr(self.database)
+    }
+    body = body + cstr(plugin) + attributes(self)
+    link.send(packet(seq, body))?
+
+    let conn = Conn(link, self, greeting.id, greeting.version, -1, none, none)
+    authenticate(conn, plugin, greeting.nonce, encrypted, deadline) catch e {
+      link.shut()
+      return e
+    }
+
+    // Text in UTF-8, all of it (4-byte characters, emoji, included), and
+    // times in UTC: a TIMESTAMP reads as the moment it holds.
+    var setup = "set names utf8mb4"
+    if self.collation != "" {
+      setup = setup + " collate " + quoted(self.collation)
+    }
+    setup = setup + ", time_zone = " + quoted(self.zone)
+    if self.sql_mode != "" {
+      setup = setup + ", sql_mode = " + quoted(self.sql_mode)
+    }
+    conn.run(setup) catch e {
+      link.shut()
+      return e
+    }
+    conn
+  }
+
+  // The TCP connection, within connect_timeout when there is one.
+  fn reach(self) -> net.Conn! {
+    if self.connect_timeout > 0 {
+      return net.connect_within(self.host, self.port, self.connect_timeout) catch e {
+        return Unavailable("mysql: {e.message}")
+      }
+    }
+
+    net.connect(self.host, self.port) catch e {
+      return Unavailable("mysql: {e.message}")
+    }
+  }
+
+  // TLS over `tcp`, the server's certificate always checked.
+  fn secure(self, tcp: net.Conn) -> tls.Conn! {
+    let c = tls.Client(self.ca, self.cert, self.key, [])
+    let deadline = if self.connect_timeout > 0 { time.now_ms() + self.connect_timeout } else { time.now_ms() + 60_000 }
+    tls.upgrade_using(tcp, self.host, c, deadline) catch e {
+      return Unavailable("mysql: {e.message}")
+    }
+  }
+
+  // One setting from the address.
+  fn setting(self, key: String, value: String) -> Config! {
+    var c = self
+
+    if key == "ssl_mode" or key == "ssl-mode" or key == "sslmode" {
+      let v = value.lower().replace("_", "-")
+      if v == "disable" or v == "disabled" {
+        c.ssl = "disable"
+      } else if v == "prefer" or v == "preferred" {
+        c.ssl = "prefer"
+      } else if v == "require" or v == "required" or v == "verify-ca" or v == "verify-identity" or v == "verify-full" {
+        // BinX always checks the certificate fully.
+        c.ssl = "require"
+      } else {
+        return Invalid("mysql: ssl_mode must be disable, prefer or require, not \"{value}\"")
+      }
+
+    } else if key == "ssl_ca" or key == "sslrootcert" {
+      c.ca = value
+
+    } else if key == "ssl_cert" {
+      c.cert = value
+
+    } else if key == "ssl_key" {
+      c.key = value
+
+    } else if key == "server_public_key" {
+      c.public_key = value
+
+    } else if key == "allow_public_key_retrieval" {
+      if value != "yes" and value != "no" and value != "true" and value != "false" {
+        return Invalid("mysql: allow_public_key_retrieval must be yes or no, not \"{value}\"")
+      }
+      c.fetch_key = value == "yes" or value == "true"
+
+    } else if key == "application_name" {
+      c.application = value
+
+    } else if key == "connection_attributes" {
+      // name:value pairs, separated by commas, as Go's driver takes them.
+      var pairs: List[String] = []
+      for item in value.split(",") {
+        let colon = item.find(":") ?? -1
+        if colon <= 0 {
+          return Invalid("mysql: connection_attributes are name:value pairs separated by commas, like team:billing,region:qc, not \"{item}\"")
+        }
+        pairs.push(item.slice(0, colon))
+        pairs.push(item.slice(colon + 1, item.len()))
+      }
+      c.attrs = pairs
+
+    } else if key == "time_zone" {
+      c.zone = value
+
+    } else if key == "collation" {
+      if not value.starts_with("utf8mb4_") {
+        return Invalid("mysql: the collation must be one of utf8mb4's (BinX text is UTF-8), like utf8mb4_0900_ai_ci or utf8mb4_unicode_ci, not \"{value}\"")
+      }
+      c.collation = value
+
+    } else if key == "sql_mode" {
+      c.sql_mode = value
+
+    } else if key == "client_found_rows" {
+      if value != "yes" and value != "no" and value != "true" and value != "false" {
+        return Invalid("mysql: client_found_rows must be yes or no, not \"{value}\"")
+      }
+      c.found_rows = value == "yes" or value == "true"
+
+    } else if key == "connect_timeout" or key == "timeout" {
+      let n = value.to_int() ?? -1
+      if n < 0 {
+        return Invalid("mysql: {key} must be a whole number, not \"{value}\"")
+      }
+      if key == "connect_timeout" {
+        // In seconds, as the mysql client reads it.
+        c.connect_timeout = n * 1000
+      } else {
+        c.timeout = n
+      }
+
+    } else if key == "target_session_attrs" {
+      if not has_text(["any", "read-write", "read-only", "primary", "standby", "prefer-standby"], value) {
+        return Invalid("mysql: target_session_attrs must be any, read-write, read-only, primary, standby or prefer-standby, not \"{value}\"")
+      }
+      c.session = value
+
+    } else if key == "load_balance_hosts" {
+      if value != "disable" and value != "random" {
+        return Invalid("mysql: load_balance_hosts must be disable or random, not \"{value}\"")
+      }
+      c.balance = value == "random"
+
+    } else {
+      return Invalid("mysql: unknown setting \"{key}\" in the address (known: ssl_mode, ssl_ca, ssl_cert, ssl_key, server_public_key, allow_public_key_retrieval, connect_timeout, timeout, application_name, connection_attributes, client_found_rows, time_zone, collation, sql_mode, target_session_attrs, load_balance_hosts)")
+    }
+
+    c
+  }
+}
+
+// What the server says first.
+type Greeting {
+  version: String
+  id: Int
+  nonce: Bytes
+  caps: Int
+  plugin: String
+}
+
+private fn greeting_of(g: Bytes) -> Greeting {
+  // 10, the version (ending in a zero byte), the connection's number, the
+  // first 8 bytes of the challenge, a zero, the low capability flags, the
+  // character set, the status, the high flags, the challenge's length,
+  // 10 reserved bytes, the rest of the challenge, the login method.
+  let version = cstring(g, 1)
+  var at = 1 + version.to_bytes().len() + 1
+  let id = g.uint32_le(at)
+  var nonce = g.slice(at + 4, at + 12)
+  at += 13
+  var caps = g.uint16_le(at)
+  at += 2
+  var plugin = ""
+
+  if at < g.len() {
+    caps = caps | (g.uint16_le(at + 3) << 16)
+    let total = g.byte(at + 5)
+    at += 16
+    let more = if total > 8 { total - 9 } else { 12 }
+    if at + more <= g.len() {
+      nonce = nonce + g.slice(at, at + more)
+      at += more + 1
+    }
+    if at < g.len() {
+      plugin = cstring(g, at)
+    }
+  }
+
+  Greeting(version, id, nonce, caps, plugin)
+}
+
+// What BinX asks of the server: MySQL 4.1's protocol and its login,
+// transactions, several statements and results (for `run` and
+// procedures), the login method named, connection attributes, OK instead
+// of EOF. Never LOCAL INFILE: a server could otherwise ask for any file.
+let CLIENT_LONG_PASSWORD = 1
+let CLIENT_FOUND_ROWS = 2
+let CLIENT_LONG_FLAG = 4
+let CLIENT_CONNECT_WITH_DB = 8
+let CLIENT_PROTOCOL_41 = 512
+let CLIENT_SSL = 2048
+let CLIENT_TRANSACTIONS = 8192
+let CLIENT_SECURE_CONNECTION = 32768
+let CLIENT_MULTI_STATEMENTS = 65536
+let CLIENT_MULTI_RESULTS = 131072
+let CLIENT_PS_MULTI_RESULTS = 262144
+let CLIENT_PLUGIN_AUTH = 524288
+let CLIENT_CONNECT_ATTRS = 1048576
+let CLIENT_PLUGIN_AUTH_LENENC = 2097152
+let CLIENT_DEPRECATE_EOF = 16777216
+
+// The login's first 32 bytes: capabilities, largest packet, character set
+// (utf8mb4_general_ci, 45: on MySQL and MariaDB alike), 23 zeros.
+private fn login_head(cfg: Config, ssl: Int) -> Bytes {
+  var caps = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS
+  caps = caps | CLIENT_SECURE_CONNECTION | CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS
+  caps = caps | CLIENT_PLUGIN_AUTH | CLIENT_CONNECT_ATTRS | CLIENT_PLUGIN_AUTH_LENENC | CLIENT_DEPRECATE_EOF | ssl
+  if cfg.database != "" {
+    caps = caps | CLIENT_CONNECT_WITH_DB
+  }
+  if cfg.found_rows {
+    caps = caps | CLIENT_FOUND_ROWS
+  }
+
+  var zeros: List[Int] = []
+  for i in 0..23 {
+    zeros.push(0)
+  }
+  int32le(caps) + int32le(16777216) + octets([45]) + octets(zeros)
+}
+
+// Connection attributes: what performance_schema.session_connect_attrs
+// shows for this connection.
+private fn attributes(cfg: Config) -> Bytes {
+  var a = empty()
+  var all = ["_client_name", "binx-mysql", "program_name", cfg.application]
+  for x in cfg.attrs {
+    all.push(x)
+  }
+  for x in all {
+    a = a + lenenc_bytes(x.to_bytes())
+  }
+  lenenc_int(a.len()) + a
+}
+
+// The answer to the server's challenge `nonce` for a login method.
+private fn scramble(plugin: String, password: String, nonce: Bytes, encrypted: Bool) -> Bytes! {
+  let challenge = if nonce.len() > 20 { nonce.slice(0, 20) } else { nonce }
+
+  if password == "" {
+    return empty()
+  }
+
+  match plugin {
+    // SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password))).
+    "mysql_native_password" -> {
+      let one = crypto.sha1(password.to_bytes())
+      let two = crypto.sha1(one)
+      xor(one, crypto.sha1(challenge + two))
+    }
+
+    // SHA256(password) XOR SHA256(SHA256(SHA256(password)) + nonce).
+    "caching_sha2_password" -> {
+      let one = crypto.sha256(password.to_bytes())
+      let two = crypto.sha256(one)
+      xor(one, crypto.sha256(two + challenge))
+    }
+
+    // The password itself, encrypted by TLS or by the server's key (asked
+    // for in `authenticate`).
+    "sha256_password" -> {
+      if encrypted { password.to_bytes() + octets([0]) } else { octets([1]) }
+    }
+
+    "mysql_clear_password" -> {
+      if not encrypted {
+        return Forbidden("mysql: the server asks for the password in clear text (mysql_clear_password): BinX sends it only over TLS (ssl_mode=require)")
+      }
+      password.to_bytes() + octets([0])
+    }
+
+    _ -> Invalid("mysql: the server asks for a login method BinX doesn't know: {plugin} (BinX knows caching_sha2_password, mysql_native_password, sha256_password and mysql_clear_password)")
+  }
+}
+
+/*
+  The rest of the login: what the server answers to it, until OK.
+
+  - OK: logged in.
+  - An error: a wrong password (Unauthorized), an unknown database...
+  - Auth switch (0xFE): "use this method instead", with a new challenge.
+  - More data (0x01): caching_sha2_password's "fast login worked" (3) or
+    "send the whole password" (4); or the server's RSA public key.
+*/
+private fn authenticate(conn: Conn, first_plugin: String, first_nonce: Bytes, encrypted: Bool, deadline: Int) -> ! {
+  var plugin = first_plugin
+  var nonce = first_nonce
+  var buf = empty()
+  var at = 0
+
+  while true {
+    let r = read_packet(conn.link, buf, at, deadline)?
+    buf = r.buf
+    at = r.at
+    let p = r.payload
+    let next = r.seq + 1
+    let head = p.byte(0)
+
+    if head == 0 {
+      return
+    }
+    if head == 255 {
+      return server_error(p)
+    }
+
+    if head == 254 {
+      // Another method, and its challenge (without the trailing zero).
+      plugin = cstring(p, 1)
+      let from = 1 + plugin.to_bytes().len() + 1
+      nonce = if from < p.len() { p.slice(from, p.len()) } else { empty() }
+      if nonce.len() > 0 and nonce.byte(nonce.len() - 1) == 0 {
+        nonce = nonce.slice(0, nonce.len() - 1)
+      }
+      var reply = scramble(plugin, conn.cfg.password, nonce, encrypted)?
+
+      // sha256_password without TLS, with the server's key in a file: the
+      // password encrypted with it, at once.
+      if plugin == "sha256_password" and not encrypted and conn.cfg.password != "" {
+        reply = public_key_reply(conn, nonce, empty())?
+      }
+      conn.link.send(packet(next, reply))?
+      continue
+    }
+
+    if head == 1 and p.len() == 2 and plugin == "caching_sha2_password" {
+      // 3: the server remembered this password (the fast login): OK follows.
+      if p.byte(1) == 3 {
+        continue
+      }
+
+      // 4: the whole password, which only an encrypted path may carry.
+      if encrypted {
+        conn.link.send(packet(next, conn.cfg.password.to_bytes() + octets([0])))?
+        continue
+      }
+      // The password encrypted with the server's key from a file; or a
+      // request for the key (2), which comes next (see head 1 below).
+      let reply = public_key_reply(conn, nonce, octets([2]))?
+      conn.link.send(packet(next, reply))?
+      continue
+    }
+
+    if head == 1 {
+      // The server's public key, as asked: the password encrypted with it.
+      let pem = p.slice(1, p.len()).to_string() ?? ""
+      let sealed = crypto.rsa_encrypt(pem, xor_password(conn.cfg.password, nonce)) catch e {
+        return Unavailable("mysql: the server's public key can't be used: {e.message}")
+      }
+      conn.link.send(packet(next, sealed))?
+      continue
+    }
+
+    return Unavailable("mysql: the server answered the login with something MySQL doesn't send (first byte {head})")
+  }
+}
+
+/*
+  The whole password for a server without TLS: encrypted with the
+  server's RSA public key, from `server_public_key` (a file); or, with
+  allow_public_key_retrieval=yes, `ask` (one byte: "send me your key"),
+  since a man in the middle could send his own key. Without either, the
+  login stops here, and says what to do.
+*/
+private fn public_key_reply(conn: Conn, nonce: Bytes, ask: Bytes) -> Bytes! {
+  if conn.cfg.public_key != "" {
+    let pem = fs.read(conn.cfg.public_key) catch e {
+      return Invalid("mysql: can't read server_public_key {conn.cfg.public_key}: {e.message}")
+    }
+    return crypto.rsa_encrypt(pem, xor_password(conn.cfg.password, nonce)) catch e {
+      return Invalid("mysql: server_public_key {conn.cfg.public_key}: {e.message}")
+    }
+  }
+  if conn.cfg.fetch_key {
+    return if ask.len() > 0 { ask } else { octets([1]) }
+  }
+  Forbidden("mysql: the server needs the whole password, and this connection isn't encrypted: use TLS (ssl_mode=require), give the server's public key (server_public_key=/path/to/key.pem), or allow asking the server for it (allow_public_key_retrieval=yes, open to a man in the middle)")
+}
+
+// The password and a zero byte, XORed with the challenge (repeated), as
+// RSA logins send it.
+private fn xor_password(password: String, nonce: Bytes) -> Bytes {
+  let p = password.to_bytes() + octets([0])
+  var out: List[Int] = []
+  for i in 0..p.len() {
+    out.push(p.byte(i) ^ nonce.byte(i % nonce.len()))
+  }
+  octets(out)
+}
+
+private fn xor(a: Bytes, b: Bytes) -> Bytes {
+  var out: List[Int] = []
+  for i in 0..a.len() {
+    out.push(a.byte(i) ^ b.byte(i))
+  }
+  octets(out)
+}
+
+// Is this server of the kind asked for (target_session_attrs)? MySQL and
+// MariaDB replicas run read-only (@@read_only), so read-only is a standby
+// and writable the primary. A server that can't say isn't.
+private fn server_is(conn: Conn, want: String) -> Bool {
+  if want == "any" {
+    return true
+  }
+  match conn.one("select @@global.read_only as ro", []) {
+    err(e) -> false
+    ok(r) -> {
+      let read_only = (r.int("ro") ?? 0) != 0
+      match want {
+        "read-write" -> not read_only
+        "primary" -> not read_only
+        _ -> read_only
+      }
+    }
+  }
+}
+
+private fn kind_name(want: String) -> String {
+  match want {
+    "read-write" -> "accepting writes"
+    "primary" -> "a primary (writable)"
+    "read-only" -> "read-only"
+    _ -> "a standby (read-only)"
+  }
+}
+
+// ================================================================ cancelling
+
+// The moment `ms` milliseconds from now, or 0 (no limit) for 0.
+private fn after(ms: Int) -> Int {
+  if ms > 0 { time.now_ms() + ms } else { 0 }
+}
+
+// ================================================================ tracing
+
+/*
+  Who hears about each statement: two functions, one called before it and
+  one after. observe.db_start and observe.db_end are such a pair, and turn
+  each statement into a client span and a duration in Prometheus:
+
+    let db = mysql.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+
+  `start` gets the statement's attributes, named as OpenTelemetry's
+  database conventions name them, in pairs:
+
+    db.system.name      mysql, or mariadb
+    db.namespace        the database
+    db.operation.name   the SQL's first word: SELECT, INSERT, CALL...
+    db.query.text       the SQL, with its ?: the values are never sent
+    server.address      the host
+    server.port         the port
+
+  and gives back a token, handed to `end` with what happened:
+  `db.response.returned_rows` when the statement gave rows; and, when it
+  failed, `error.type` and `db.response.status_code` (the server's error
+  number, like 1062) and `error.message`.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+// A failure's kind as text, for error.type.
+private fn kind_text(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// The SQL's first word, in capitals: what OpenTelemetry calls the operation.
+private fn operation_of(sql: String) -> String {
+  let words = sql.trim().split(" ")
+  let first = words[0].split("\n")[0]
+  first.upper()
+}
+
+// ================================================================ the pool
+
+/*
+  A connection that many processes share: each call borrows one of up to
+  `size` real connections, and gives it back when done.
+
+    let db = mysql.pool("mysql://app:secret@localhost/shop", 10)?
+    spawn handle(db, request)    // each process uses db as usual
+
+  A connection that comes back broken is closed and replaced; one left
+  inside a transaction is rolled back; one held by a process that crashes
+  is closed. The first connection opens at once, so a wrong address or
+  password fails here.
+*/
+fn pool(url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("mysql: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = parse_url(url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, cfg, size, first)
+
+  Conn(Pooled(box), cfg, 0, first.version, -1, none, none)
+}
+
+// What the pool's process is asked.
+enum Ask {
+  // A process wants a connection: send it to `reply`. `who` is watched, so
+  // a connection it never gives back (it crashed) is closed.
+  Take(reply: Channel[Conn!], who: Process)
+
+  // Connection `id` comes back; `healthy` when it can be lent again.
+  Give(id: Int, healthy: Bool)
+
+  // The process that had connection `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// A process waiting for a connection.
+type Waiter {
+  reply: Channel[Conn!]
+  who: Process
+}
+
+// The pool's process: owns every connection, and lends them one at a time.
+// Idle connections and waiting processes are kept in Maps, which keep the
+// order things were added in: the first key is the oldest.
+private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+  var idle: Map[Int, Conn] = {0: first}
+  var lent: Map[Int, Conn] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var count = 1
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Unavailable("mysql: the pool is closed"))
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+
+      Give(id, healthy) -> {
+        // Back in time: its guard isn't needed.
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            if healthy and not closed {
+              idle[id] = c
+            } else {
+              c.link.shut()
+              count -= 1
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Lost(id) -> {
+        // Its process ended holding it, in the middle of who knows what:
+        // close it, and the server rolls back whatever was open.
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            c.link.shut()
+            count -= 1
+          }
+          none -> {}
+        }
+      }
+
+      Shut -> {
+        // Idle connections close now; lent ones when they come back.
+        closed = true
+
+        for c in idle.values() {
+          c.close()
+        }
+        idle = {}
+
+        for w in waiting.values() {
+          w.reply.send(Unavailable("mysql: the pool is closed"))
+        }
+        waiting = {}
+      }
+    }
+
+    // Serve whoever waits, oldest first, while a connection is idle or
+    // there's room to open one.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? Waiter(channel(), process.current())
+
+      if w.who.ended() {
+        // It ended while waiting: it needs nothing.
+        waiting.remove(wid)
+        continue
+      }
+
+      var conn: Conn? = none
+
+      if idle.len() > 0 {
+        let oldest = idle.keys()[0]
+        conn = idle[oldest]
+        idle.remove(oldest)
+
+      } else if count < size {
+        match cfg.open() {
+          ok(c) -> {
+            conn = c
+            count += 1
+          }
+          err(e) -> {
+            waiting.remove(wid)
+            w.reply.send(e)
+            continue
+          }
+        }
+      }
+
+      match conn {
+        none -> break
+        some(c) -> {
+          waiting.remove(wid)
+          serial += 1
+
+          var lend = c
+          lend.lent = serial
+          lend.home = box
+
+          lent[serial] = c
+          guards[serial] = spawn guard(w.who, serial, box)
+          w.reply.send(lend)
+        }
+      }
+    }
+  }
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding the connection. (When the connection comes back first, the
+// pool stops this guard.)
+private fn guard(who: Process, id: Int, box: Channel[Ask]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+// Asks the pool for a connection, and waits for it.
+private fn borrow(box: Channel[Ask]) -> Conn! {
+  let reply: Channel[Conn!] = channel()
+  box.send(Take(reply, process.current()))
+
+  // The pool always answers (it never closes its mailbox).
+  reply.receive() ?? Unavailable("mysql: the pool is closed")
+}
+
+// ================================================================ shards
+
+/*
+  Rows spread over several databases by a key (a customer, a tenant), each
+  with its own pool, as the postgres package's shards:
+
+    let db = mysql.shards(["mysql://app:secret@db-1/shop", "mysql://app:secret@db-2/shop"], 10)?
+    db.on(customer_id).exec("insert into orders (customer_id, total) values (?, ?)", [customer_id, "42.50"])?
+
+  A key's database comes from the key and the databases' names
+  (host:port/database), by rendezvous hashing: every program with the same
+  list finds the same one, in any order. A database that is down is never
+  replaced by another: its keys fail with Unavailable until it's back.
+*/
+fn shards(urls: List[String], size: Int) -> Shards! {
+  if urls.len() == 0 {
+    return Invalid("mysql: shards need at least one database")
+  }
+
+  var names: List[String] = []
+  var pools: Map[String, Conn] = {}
+  for url in urls {
+    let cfg = parse_url(url) catch e {
+      close_all(pools)
+      return e
+    }
+    let name = "{cfg.host}:{cfg.port}/{cfg.database}"
+    if pools.has(name) {
+      close_all(pools)
+      return Invalid("mysql: the database {name} is listed twice")
+    }
+    let p = pool(url, size) catch e {
+      close_all(pools)
+      return e
+    }
+    names.push(name)
+    pools[name] = p
+  }
+
+  Shards(names, pools)
+}
+
+type Shards {
+  names: List[String]
+  pools: Map[String, Conn]
+
+  // The pool of the database holding `key`.
+  fn on(self, key: String) -> Conn {
+    self.pools[self.shard_of(key)] ?? panic("mysql: a shard without a pool")
+  }
+
+  // The name (host:port/database) of the database holding `key`.
+  fn shard_of(self, key: String) -> String {
+    var best = ""
+    var top = -1
+    for n in self.names {
+      // 63 bits from two hashes: a tie would need both to match.
+      let score = ((fnv32("{n}\n{key}") >> 1) << 32) | fnv32("{key}\n{n}")
+      if score > top {
+        top = score
+        best = n
+      }
+    }
+    best
+  }
+
+  // Every database's pool, in the order given.
+  fn all(self) -> List[Conn] {
+    var out: List[Conn] = []
+    for n in self.names {
+      out.push(self.pools[n] ?? panic("mysql: a shard without a pool"))
+    }
+    out
+  }
+
+  fn close(self) {
+    close_all(self.pools)
+  }
+}
+
+private fn close_all(pools: Map[String, Conn]) {
+  for n in pools.keys() {
+    match pools[n] {
+      some(p) -> p.close()
+      none -> {}
+    }
+  }
+}
+
+// FNV-1a over 32 bits, then mixed: the same for a name everywhere,
+// forever (a key's database depends on it). The same as the postgres
+// package's.
+private fn fnv32(s: String) -> Int {
+  var h = 2166136261
+  let b = s.to_bytes()
+  for i in 0..b.len() {
+    h = ((h ^ b.byte(i)) * 16777619) & 4294967295
+  }
+  h = ((h ^ (h >> 16)) * 73244475) & 4294967295
+  h = ((h ^ (h >> 16)) * 73244475) & 4294967295
+  h ^ (h >> 16)
+}
+
+// ================================================================ rows
+
+// One row of a result. Read its columns by name: `row.string("name")`.
+type Row {
+  names: List[String]
+  index: Map[String, Int]
+  cols: List[Column]
+
+  // The values as the text protocol writes them (numbers and dates as
+  // text, BLOBs as their bytes); none is NULL.
+  values: List[Bytes?]
+
+  // The column `name` as text; none if it is NULL. A BLOB that isn't
+  // UTF-8 stops the program: read it with `bytes`.
+  fn string(self, name: String) -> String? {
+    let i = self.position(name)
+    match self.values[i] {
+      none -> none
+      some(v) -> v.to_string() ?? wrong_text(name, "{v.len()} bytes that aren't UTF-8", "text (read it with row.bytes)")
+    }
+  }
+
+  // The column `name` as an Int; none if it is NULL.
+  fn int(self, name: String) -> Int? {
+    match self.string(name) {
+      none -> none
+      some(s) -> s.to_int() ?? wrong(name, s, "an Int")
+    }
+  }
+
+  // The column `name` as a Float; none if it is NULL.
+  fn float(self, name: String) -> Float? {
+    match self.string(name) {
+      none -> none
+      some(s) -> s.to_float() ?? wrong_float(name, s)
+    }
+  }
+
+  // The column `name` as a Decimal (exact: for money and DECIMAL); none if
+  // it is NULL.
+  fn decimal(self, name: String) -> Decimal? {
+    match self.string(name) {
+      none -> none
+      some(s) -> s.to_decimal() ?? wrong_decimal(name, s)
+    }
+  }
+
+  // The column `name` (BOOLEAN, which MySQL stores as TINYINT, or BIT(1))
+  // as a Bool; none if it is NULL.
+  fn bool(self, name: String) -> Bool? {
+    let i = self.position(name)
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        // BIT(1) comes as one byte, 0 or 1.
+        if self.cols[i].kind == 16 and v.len() == 1 {
+          return v.byte(0) != 0
+        }
+        let s = v.to_string() ?? ""
+        if s != "0" and s != "1" {
+          let _ = wrong(name, s, "a Bool (0 or 1)")
+        }
+        s == "1"
+      }
+    }
+  }
+
+  // The column `name` as Bytes, exactly as stored (BLOB, BINARY, any
+  // column); none if it is NULL.
+  fn bytes(self, name: String) -> Bytes? {
+    self.values[self.position(name)]
+  }
+
+  // The column `name` (DATETIME, TIMESTAMP or DATE) as a time.Time, read
+  // as UTC; none if it is NULL. The connection's time zone is UTC (see
+  // `connect`), so a TIMESTAMP is the moment it holds.
+  fn timestamp(self, name: String) -> time.Time? {
+    match self.string(name) {
+      none -> none
+      some(s) -> {
+        if s.starts_with("0000-00-00") {
+          let _ = wrong(name, s, "a date (MySQL's zero date isn't one)")
+        }
+        let iso = if s.len() == 10 { s + " 00:00:00" } else { s }
+        time.parse(iso) catch bad { wrong_time(name, s) }
+      }
+    }
+  }
+
+  // The names of the row's columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.names
+  }
+
+  private fn position(self, name: String) -> Int {
+    match self.index[name] {
+      some(i) -> i
+      none -> panic("mysql: no column \"{name}\" in this row (its columns: {self.names.join(", ")})")
+    }
+  }
+}
+
+// A value that isn't what the program asked for: a mistake in the program
+// (the wrong column or getter), so it stops, saying what the value was.
+private fn wrong(name: String, value: String, want: String) -> Int {
+  panic("mysql: column \"{name}\" holds {value}, which isn't {want}")
+}
+
+private fn wrong_text(name: String, value: String, want: String) -> String {
+  panic("mysql: column \"{name}\" holds {value}, which isn't {want}")
+}
+
+private fn wrong_float(name: String, value: String) -> Float {
+  panic("mysql: column \"{name}\" holds {value}, which isn't a Float")
+}
+
+private fn wrong_decimal(name: String, value: String) -> Decimal {
+  panic("mysql: column \"{name}\" holds {value}, which isn't a Decimal")
+}
+
+private fn wrong_time(name: String, value: String) -> time.Time {
+  panic("mysql: column \"{name}\" holds {value}, which isn't a time BinX can read (YYYY-MM-DD HH:MM:SS, from 1677 to 2262)")
+}
+
+// A column definition: catalog, schema, table, original table, name,
+// original name (all length-prefixed), then 12 fixed bytes.
+private fn column_of(p: Bytes) -> Column {
+  var at = 0
+  var name = ""
+  for i in 0..6 {
+    let s = lenenc_text(p, at)
+    if i == 4 {
+      name = s.text
+    }
+    at = s.next
+  }
+  // The 12 bytes' own length, then the character set (2), the length (4),
+  // the type (1), flags (2), decimals (1).
+  at += 1
+  Column(name, p.byte(at + 6), p.uint16_le(at + 7), p.uint16_le(at), p.byte(at + 9))
+}
+
+// A row of the text protocol: each value length-prefixed, 0xFB for NULL.
+private fn text_row(p: Bytes, n: Int) -> List[Bytes?] {
+  var out: List[Bytes?] = []
+  var at = 0
+  for i in 0..n {
+    if p.byte(at) == 251 {
+      out.push(none)
+      at += 1
+    } else {
+      let len = lenenc(p, at)
+      out.push(p.slice(len.next, len.next + len.value))
+      at = len.next + len.value
+    }
+  }
+  out
+}
+
+/*
+  A row of the binary protocol (a prepared statement's): a zero, a bitmap
+  of NULLs (offset by 2 bits), then each value in its type's form, written
+  here as the text protocol would.
+*/
+private fn binary_row(p: Bytes, cols: List[Column]) -> List[Bytes?] {
+  var out: List[Bytes?] = []
+  var at = 1 + (cols.len() + 9) / 8
+
+  for i in 0..cols.len() {
+    let bit = i + 2
+    if p.byte(1 + bit / 8) & (1 << (bit % 8)) != 0 {
+      out.push(none)
+      continue
+    }
+
+    let c = cols[i]
+    let unsigned = c.flags & 32 != 0
+    let t = c.kind
+
+    if t == 1 {
+      let v = p.byte(at)
+      out.push("{if unsigned or v < 128 { v } else { v - 256 }}".to_bytes())
+      at += 1
+    } else if t == 2 or t == 13 {
+      out.push("{if unsigned { p.uint16_le(at) } else { p.int16_le(at) }}".to_bytes())
+      at += 2
+    } else if t == 3 or t == 9 {
+      out.push("{if unsigned { p.uint32_le(at) } else { p.int32_le(at) }}".to_bytes())
+      at += 4
+    } else if t == 8 {
+      let v = p.int64_le(at)
+      out.push((if unsigned and v < 0 { unsigned64(p.uint32_le(at + 4), p.uint32_le(at)) } else { "{v}" }).to_bytes())
+      at += 8
+    } else if t == 4 {
+      out.push("{float32(p.uint32_le(at))}".to_bytes())
+      at += 4
+    } else if t == 5 {
+      out.push("{float64(p.uint32_le(at + 4), p.uint32_le(at))}".to_bytes())
+      at += 8
+    } else if t == 7 or t == 10 or t == 12 {
+      let n = p.byte(at)
+      out.push(date_text(p, at + 1, n, t == 10, c.decimals).to_bytes())
+      at += 1 + n
+    } else if t == 11 {
+      let n = p.byte(at)
+      out.push(time_text(p, at + 1, n, c.decimals).to_bytes())
+      at += 1 + n
+    } else {
+      // DECIMAL, strings, BLOBs, JSON, BIT, ENUM, SET: length-prefixed.
+      let len = lenenc(p, at)
+      out.push(p.slice(len.next, len.next + len.value))
+      at = len.next + len.value
+    }
+  }
+  out
+}
+
+// An unsigned 64-bit number past Int's range, from its two halves, as
+// text: long division by 10 on four 16-bit pieces.
+private fn unsigned64(hi: Int, lo: Int) -> String {
+  var parts = [hi >> 16, hi & 65535, lo >> 16, lo & 65535]
+  var digits = ""
+  while parts[0] + parts[1] + parts[2] + parts[3] > 0 {
+    var rem = 0
+    for i in 0..4 {
+      let cur = rem * 65536 + parts[i]
+      parts[i] = cur / 10
+      rem = cur % 10
+    }
+    digits = "{rem}" + digits
+  }
+  digits
+}
+
+// IEEE 754 numbers from their bits.
+private fn float64(hi: Int, lo: Int) -> Float {
+  let exp = (hi >> 20) & 2047
+  let mant = (hi & 1048575) * 4294967296 + lo
+  let sign = if hi >> 31 != 0 { -1.0 } else { 1.0 }
+  if exp == 0 {
+    return sign * mant.to_float() * math.pow(2.0, -1074.0)
+  }
+  sign * (mant + 4503599627370496).to_float() * math.pow(2.0, (exp - 1075).to_float())
+}
+
+private fn float32(bits: Int) -> Float {
+  let exp = (bits >> 23) & 255
+  let mant = bits & 8388607
+  let sign = if bits >> 31 != 0 { -1.0 } else { 1.0 }
+  if exp == 0 {
+    return sign * mant.to_float() * math.pow(2.0, -149.0)
+  }
+  sign * (mant + 8388608).to_float() * math.pow(2.0, (exp - 150).to_float())
+}
+
+// A binary DATE, DATETIME or TIMESTAMP (0, 4, 7 or 11 bytes) as text,
+// with as many digits after the second as the column has (MySQL leaves a
+// zero fraction out of the binary form; the text form never does).
+private fn date_text(p: Bytes, at: Int, n: Int, date_only: Bool, digits: Int) -> String {
+  if n == 0 {
+    return if date_only { "0000-00-00" } else { "0000-00-00 00:00:00" + fraction(0, digits, false) }
+  }
+  let day = "{four(p.uint16_le(at))}-{two(p.byte(at + 2))}-{two(p.byte(at + 3))}"
+  if date_only {
+    return day
+  }
+  var text = "{day} {two(if n >= 7 { p.byte(at + 4) } else { 0 })}:{two(if n >= 7 { p.byte(at + 5) } else { 0 })}:{two(if n >= 7 { p.byte(at + 6) } else { 0 })}"
+  text + fraction(if n == 11 { p.uint32_le(at + 7) } else { 0 }, digits, n == 11)
+}
+
+// A binary TIME (0, 8 or 12 bytes): hours past 24 and negative ones too.
+private fn time_text(p: Bytes, at: Int, n: Int, digits: Int) -> String {
+  if n == 0 {
+    return "00:00:00" + fraction(0, digits, false)
+  }
+  let hours = p.uint32_le(at + 1) * 24 + p.byte(at + 5)
+  var text = "{if p.byte(at) == 1 { "-" } else { "" }}{two(hours)}:{two(p.byte(at + 6))}:{two(p.byte(at + 7))}"
+  text + fraction(if n == 12 { p.uint32_le(at + 8) } else { 0 }, digits, n == 12)
+}
+
+// The fraction of a second: the column's digits (1 to 6); for a column
+// that doesn't say (MariaDB's expressions), all six when there is one.
+private fn fraction(micro: Int, digits: Int, sent: Bool) -> String {
+  if digits >= 1 and digits <= 6 {
+    return "." + six(micro).slice(0, digits)
+  }
+  if sent { ".{six(micro)}" } else { "" }
+}
+
+private fn two(n: Int) -> String {
+  if n < 10 { "0{n}" } else { "{n}" }
+}
+
+private fn four(n: Int) -> String {
+  var s = "{n}"
+  while s.len() < 4 {
+    s = "0" + s
+  }
+  s
+}
+
+private fn six(n: Int) -> String {
+  var s = "{n}"
+  while s.len() < 6 {
+    s = "0" + s
+  }
+  s
+}
+
+// ================================================================ server errors
+
+/*
+  An ERR packet as a BinX failure: 0xFF, the error number, # and the
+  SQLSTATE, the message. The number and SQLSTATE go in e.fields["code"]
+  and e.fields["sqlstate"]:
+
+    Conflict        a duplicate (1062), a foreign key (1451, 1452), a
+                    deadlock (1213) or lock wait (1205): run it again
+    Invalid         bad data: too long, NULL in a NOT NULL column, out of
+                    range (SQLSTATE 22..., 23...)
+    Unauthorized    a wrong user or password (1045, 1698)
+    Forbidden       no permission (1044, 1142, 1143, 1227)
+    NotFound        no such table, column or database (1146, 1054, 1049)
+    Unavailable     the server is read-only (1290, a replica), shutting
+                    down, or out of connections
+    Failed          anything else (a syntax error is 1064)
+*/
+private fn server_error(p: Bytes) -> Error {
+  var out: Error? = none
+  raise(p) catch e { out = e }
+  out ?? panic("mysql: an error packet that isn't one")
+}
+
+private fn raise(p: Bytes) -> ! {
+  let number = p.uint16_le(1)
+  var state = ""
+  var from = 3
+  if p.len() > 3 and p.byte(3) == 35 {
+    state = p.slice(4, 9).to_string() ?? ""
+    from = 9
+  }
+  let said = p.slice(from, p.len()).to_string() ?? "error"
+  let text = "mysql: {said} [{number}]"
+  let fields: Map[String, String] = {"code": "{number}", "sqlstate": state, "message": said}
+
+  if has_int([1062, 1586, 1451, 1452, 1213, 1205, 1020, 1022, 1557, 1761, 1762], number) {
+    return Conflict(text, fields)
+  }
+  if has_int([1045, 1698, 1251], number) {
+    return Unauthorized(text, fields)
+  }
+  if has_int([1044, 1142, 1143, 1227, 1370, 1410], number) {
+    return Forbidden(text, fields)
+  }
+  if has_int([1146, 1054, 1049, 1305, 1091, 1176], number) {
+    return NotFound(text, fields)
+  }
+  if has_int([1290, 1836, 1040, 1053, 1203, 1129, 1130, 1159, 1160, 1161], number) {
+    return Unavailable(text, fields)
+  }
+  if state.starts_with("22") or state.starts_with("23") {
+    return Invalid(text, fields)
+  }
+  Failed(text, fields)
+}
+
+// ================================================================ the wire
+
+// An OK packet: 0 (or 0xFE when it ends rows), the rows changed, the last
+// AUTO_INCREMENT id, the server's status flags.
+type Ok {
+  affected: Int
+  insert_id: Int
+  status: Int
+}
+
+private fn ok_packet(p: Bytes) -> Ok {
+  // An EOF (0xFE, warnings, status), from a server that sends them
+  // although asked not to: no counts.
+  if p.byte(0) == 254 and p.len() == 5 {
+    return Ok(0, 0, p.uint16_le(3))
+  }
+  let a = lenenc(p, 1)
+  let b = lenenc(p, a.next)
+  Ok(a.value, b.value, p.uint16_le(b.next))
+}
+
+// A packet: 3 bytes of length (little-endian), a sequence number, the
+// payload; payloads of 16 MB and more go in several.
+private fn packet(seq: Int, payload: Bytes) -> Bytes {
+  var out = empty()
+  var at = 0
+  var s = seq
+  while true {
+    let n = if payload.len() - at >= 16777215 { 16777215 } else { payload.len() - at }
+    out = out + octets([n & 255, (n >> 8) & 255, (n >> 16) & 255, s & 255]) + payload.slice(at, at + n)
+    at += n
+    s += 1
+    if n < 16777215 {
+      break
+    }
+  }
+  out
+}
+
+// The next whole packet from the bytes in `buf` from `at`, reading more
+// from the server as needed. A payload of exactly 16 MB - 1 continues in
+// the next packet.
+private fn read_packet(link: Link, start: Bytes, from: Int, deadline: Int) -> Read! {
+  var buf = start
+  var at = from
+  var payload = empty()
+  var seq = 0
+
+  while true {
+    while buf.len() - at < 4 {
+      buf = more(link, buf, at, deadline)?
+      at = 0
+    }
+    let n = buf.byte(at) | (buf.byte(at + 1) << 8) | (buf.byte(at + 2) << 16)
+    seq = buf.byte(at + 3)
+    while buf.len() - at < 4 + n {
+      buf = more(link, buf, at, deadline)?
+      at = 0
+    }
+    payload = payload + buf.slice(at + 4, at + 4 + n)
+    at += 4 + n
+    if n < 16777215 {
+      break
+    }
+  }
+
+  if payload.len() == 0 {
+    return Unavailable("mysql: the server sent an empty packet", {"broken": "yes"})
+  }
+  Read(payload, seq, buf, at)
+}
+
+// What's left of `buf` from `at`, and the next bytes from the server.
+private fn more(link: Link, buf: Bytes, at: Int, deadline: Int) -> Bytes! {
+  match link.recv(deadline)? {
+    none -> Unavailable("mysql: the server closed the connection", {"broken": "yes"})
+    some(chunk) -> buf.slice(at, buf.len()) + chunk
+  }
+}
+
+// A length-encoded number: one byte under 251, or 0xFC, 0xFD, 0xFE and 2,
+// 3 or 8 bytes. Its value, and where what follows it starts.
+type Lenenc {
+  value: Int
+  next: Int
+}
+
+private fn lenenc(p: Bytes, at: Int) -> Lenenc {
+  let b = p.byte(at)
+  if b < 251 {
+    return Lenenc(b, at + 1)
+  }
+  if b == 252 {
+    return Lenenc(p.uint16_le(at + 1), at + 3)
+  }
+  if b == 253 {
+    return Lenenc(p.byte(at + 1) | (p.byte(at + 2) << 8) | (p.byte(at + 3) << 16), at + 4)
+  }
+  Lenenc(p.int64_le(at + 1), at + 9)
+}
+
+type Text {
+  text: String
+  next: Int
+}
+
+private fn lenenc_text(p: Bytes, at: Int) -> Text {
+  let n = lenenc(p, at)
+  Text(p.slice(n.next, n.next + n.value).to_string() ?? "", n.next + n.value)
+}
+
+private fn lenenc_int(n: Int) -> Bytes {
+  if n < 251 {
+    return octets([n])
+  }
+  if n < 65536 {
+    return octets([252, n & 255, n >> 8])
+  }
+  if n < 16777216 {
+    return octets([253, n & 255, (n >> 8) & 255, n >> 16])
+  }
+  octets([254]) + int32le(n & 4294967295) + int32le(n >> 32)
+}
+
+private fn lenenc_bytes(b: Bytes) -> Bytes {
+  lenenc_int(b.len()) + b
+}
+
+private fn int32le(n: Int) -> Bytes {
+  octets([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
+}
+
+private fn cstr(s: String) -> Bytes {
+  s.to_bytes() + octets([0])
+}
+
+// The text from `at` up to the next zero byte (or the end).
+private fn cstring(p: Bytes, at: Int) -> String {
+  var end = at
+  while end < p.len() and p.byte(end) != 0 {
+    end += 1
+  }
+  p.slice(at, end).to_string() ?? ""
+}
+
+private fn octets(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("mysql: a byte out of range")
+}
+
+private fn empty() -> Bytes {
+  "".to_bytes()
+}
+
+private fn has_text(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+private fn has_int(xs: List[Int], x: Int) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}
+
+// Text quoted for MySQL, for the settings sent when connecting: ' and \
+// doubled, so a setting can only ever be a value.
+private fn quoted(text: String) -> String {
+  "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+}
+
+/*
+  A name (a savepoint, a table) quoted for MySQL: `name`, with ` doubled.
+  For names that come from outside the program; values never go in SQL.
+*/
+fn identifier(name: String) -> String {
+  "`" + name.replace("`", "``") + "`"
+}
+
+// ================================================================ addresses
+
+// A server in the address.
+type Place {
+  host: String
+  port: Int
+}
+
+/*
+  mysql://user:password@host:port/database?setting=value&...
+
+  mariadb:// works too. Several servers: host1:3306,host2:3306. A password
+  with @, : or / in it is written with % escapes (p%40ss for p@ss).
+*/
+private fn parse_url(url: String) -> Config! {
+  var rest = ""
+  if url.starts_with("mysql://") {
+    rest = url.slice(8, url.len())
+  } else if url.starts_with("mariadb://") {
+    rest = url.slice(10, url.len())
+  } else {
+    return Invalid("mysql: the address must start with mysql:// or mariadb://, like mysql://user:password@localhost:3306/shop")
+  }
+
+  var cfg = Config("localhost", 3306, "", "", "", "prefer", "", "", "", "", false, "binx", [], false, "+00:00", "", "", 0, 0, [], "any", false)
+
+  // The settings, after `?`.
+  match rest.find("?") {
+    none -> {}
+    some(q) -> {
+      for pair in rest.slice(q + 1, rest.len()).split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        let key = pair.slice(0, eq)
+        let value = decode(pair.slice(if eq < pair.len() { eq + 1 } else { eq }, pair.len()))
+        cfg = cfg.setting(key, value)?
+      }
+      rest = rest.slice(0, q)
+    }
+  }
+
+  // The database, after the first `/`.
+  match rest.find("/") {
+    none -> {}
+    some(slash) -> {
+      cfg.database = decode(rest.slice(slash + 1, rest.len()))
+      rest = rest.slice(0, slash)
+    }
+  }
+
+  // user:password@ (the last @: a password may hold one, written %40).
+  let at = last(rest, 64)
+  if at >= 0 {
+    let info = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+
+    match info.find(":") {
+      none -> cfg.user = decode(info)
+      some(colon) -> {
+        cfg.user = decode(info.slice(0, colon))
+        cfg.password = decode(info.slice(colon + 1, info.len()))
+      }
+    }
+  }
+
+  if cfg.user == "" {
+    return Invalid("mysql: the address needs a user: mysql://user:password@host/database")
+  }
+
+  // host:port, or [an IPv6 address]:port; several, separated by commas.
+  var hosts: List[Place] = []
+  for part in rest.split(",") {
+    hosts.push(place_of(part)?)
+  }
+  cfg.hosts = hosts
+  cfg.host = hosts[0].host
+  cfg.port = hosts[0].port
+  cfg
+}
+
+// host:port, or [an IPv6 address]:port; localhost and 3306 when left out.
+private fn place_of(text: String) -> Place! {
+  var rest = text
+  var host = ""
+  var port = 3306
+
+  if rest.starts_with("[") {
+    let close = rest.find("]") ?? rest.len()
+    host = rest.slice(1, close)
+    rest = rest.slice(if close < rest.len() { close + 1 } else { close }, rest.len())
+    if rest.starts_with(":") {
+      port = rest.slice(1, rest.len()).to_int() ?? -1
+    }
+  } else {
+    let colon = last(rest, 58)
+    if colon >= 0 {
+      host = rest.slice(0, colon)
+      port = rest.slice(colon + 1, rest.len()).to_int() ?? -1
+    } else {
+      host = rest
+    }
+  }
+
+  if host == "" {
+    host = "localhost"
+  }
+  if port < 1 or port > 65535 {
+    return Invalid("mysql: the port in the address must be a number from 1 to 65535")
+  }
+  Place(host, port)
+}
+
+// The servers in a random order.
+private fn shuffled(xs: List[Place]) -> List[Place] {
+  var out = xs
+  var i = out.len() - 1
+  while i > 0 {
+    let j = math.random_int(0, i)
+    let t = out[i]
+    out[i] = out[j]
+    out[j] = t
+    i -= 1
+  }
+  out
+}
+
+// The last position of byte `b` in `s`, or -1.
+private fn last(s: String, b: Int) -> Int {
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == b {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+// Undoes %XX escapes (a password with an @ is written %40).
+private fn decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+  let b = s.to_bytes()
+  var out: List[Int] = []
+  var i = 0
+  while i < b.len() {
+    if b.byte(i) == 37 and i + 2 < b.len() + 0 {
+      out.push(hex(b.byte(i + 1)) * 16 + hex(b.byte(i + 2)))
+      i += 3
+    } else {
+      out.push(b.byte(i))
+      i += 1
+    }
+  }
+  (Bytes.from_list(out) ?? b).to_string() ?? s
+}
+
+private fn hex(c: Int) -> Int {
+  if c >= 97 {
+    return c - 87
+  }
+  if c >= 65 {
+    return c - 55
+  }
+  c - 48
+}
