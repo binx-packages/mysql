@@ -37,19 +37,6 @@ fn test_a_payload_of_16_mb_goes_in_two_packets() {
   assert_eq(wire.byte(16777219), 0)
 }
 
-// ------------------------------------------------------------ floats
-
-fn test_floats_from_their_bits() {
-  assert_eq(mysql.float64(1074397184, 0), 3.25)
-  assert_eq(mysql.float64(0, 0), 0.0)
-  assert_eq(mysql.float32(1069547520), 1.5)
-  assert_eq(mysql.float32(3217031168), -1.5)
-
-  // The smallest numbers (subnormal): no hidden 1 bit.
-  assert_eq(mysql.float64(0, 1), 4.9406564584124654e-324)
-  assert(mysql.float32(1) > 0.0 and mysql.float32(1) < 1.5e-45, "{mysql.float32(1)}")
-}
-
 fn test_unsigned_64_bit_numbers_as_text() {
   assert_eq(mysql.unsigned64(4294967295, 4294967295), "18446744073709551615")
   assert_eq(mysql.unsigned64(2147483648, 0), "9223372036854775808")

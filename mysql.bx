@@ -1896,10 +1896,10 @@ private fn binary_row(p: Bytes, cols: List[Column]) -> List[Bytes?] {
       out.push((if unsigned and v < 0 { unsigned64(p.uint32_le(at + 4), p.uint32_le(at)) } else { "{v}" }).to_bytes())
       at += 8
     } else if t == 4 {
-      out.push("{float32(p.uint32_le(at))}".to_bytes())
+      out.push("{math.float32_from_bits(p.uint32_le(at))}".to_bytes())
       at += 4
     } else if t == 5 {
-      out.push("{float64(p.uint32_le(at + 4), p.uint32_le(at))}".to_bytes())
+      out.push("{math.float_from_bits(p.int64_le(at))}".to_bytes())
       at += 8
     } else if t == 7 or t == 10 or t == 12 {
       let n = p.byte(at)
@@ -1934,27 +1934,6 @@ private fn unsigned64(hi: Int, lo: Int) -> String {
     digits = "{rem}" + digits
   }
   digits
-}
-
-// IEEE 754 numbers from their bits.
-private fn float64(hi: Int, lo: Int) -> Float {
-  let exp = (hi >> 20) & 2047
-  let mant = (hi & 1048575) * 4294967296 + lo
-  let sign = if hi >> 31 != 0 { -1.0 } else { 1.0 }
-  if exp == 0 {
-    return sign * mant.to_float() * math.pow(2.0, -1074.0)
-  }
-  sign * (mant + 4503599627370496).to_float() * math.pow(2.0, (exp - 1075).to_float())
-}
-
-private fn float32(bits: Int) -> Float {
-  let exp = (bits >> 23) & 255
-  let mant = bits & 8388607
-  let sign = if bits >> 31 != 0 { -1.0 } else { 1.0 }
-  if exp == 0 {
-    return sign * mant.to_float() * math.pow(2.0, -149.0)
-  }
-  sign * (mant + 8388608).to_float() * math.pow(2.0, (exp - 150).to_float())
 }
 
 // A binary DATE, DATETIME or TIMESTAMP (0, 4, 7 or 11 bytes) as text,
