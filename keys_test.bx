@@ -181,10 +181,12 @@ fn secure(l: tls.Listener) {
   let tcp = l.tcp.accept() ?? panic("no client")
   let _ = tcp.write_bytes(frame(0, greeting("caching_sha2_password", true)))
 
-  // The SSLRequest (32 bytes) in plain text, then TLS.
+  // The SSLRequest (32 bytes and its header) in plain text, then TLS:
+  // read exactly that much, since the client starts TLS without waiting
+  // and both may arrive together.
   var plain = text("")
   while plain.len() < 36 {
-    plain = plain + (tcp.read_bytes() ?? panic("no SSLRequest"))
+    plain = plain + (tcp.read_bytes_up_to(36 - plain.len()) ?? panic("no SSLRequest"))
   }
   let c = tls.wrap(tcp, l.config) ?? panic("no TLS")
   let more = fn() -> Bytes { c.read_bytes() ?? panic("the client left") }
