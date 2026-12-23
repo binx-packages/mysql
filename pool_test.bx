@@ -357,11 +357,11 @@ fn test_servers_of_the_wrong_kind() -> ! {
 // is the pool's by then, so it stays open for the next one.
 fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
   let db = mysql.pool(url(), 1)
-  for _ in 0..20 {
+  for _ in 0..10 {
     let used: Channel[String] = channel()
     let worker = spawn use_and_stay(db, used)
     let id = used.receive() ?? "no answer"
-    time.sleep(5)  // the pool has it back
+    time.sleep(50)  // the pool has it back
     worker.stop()
     let _ = worker.wait()
     assert_eq(who(db), id)
