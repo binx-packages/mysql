@@ -352,3 +352,32 @@ fn test_servers_of_the_wrong_kind() -> ! {
     err(e) -> assert(e.message.contains("isn't accepting writes"), e.message)
   }
 }
+
+// A process gives its connection back and is stopped later: the connection
+// is the pool's by then, so it stays open for the next one.
+fn test_a_stopped_process_doesnt_take_the_pools_connection() -> ! {
+  let db = mysql.pool(url(), 1)
+  for _ in 0..20 {
+    let used: Channel[String] = channel()
+    let worker = spawn use_and_stay(db, used)
+    let id = used.receive() ?? "no answer"
+    time.sleep(5)  // the pool has it back
+    worker.stop()
+    let _ = worker.wait()
+    assert_eq(who(db), id)
+  }
+
+  // Only a connection can be kept, not the pool that lends it.
+  assert_eq(db.link.keep(), false)
+  db.close()
+}
+
+// The server's number for the connection that answers.
+fn who(db: mysql.Conn) -> String! {
+  "{db.one("select connection_id() as id", []).int("id") ?? 0}"
+}
+
+fn use_and_stay(db: mysql.Conn, used: Channel[String]) {
+  used.send(who(db) ?? "failed")
+  time.sleep(60_000)
+}
