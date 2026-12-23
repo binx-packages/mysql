@@ -2,5 +2,11 @@
   "name": "mysql_examples",
   "dependencies": {
     "mysql": ".."
+  },
+  "permissions": {
+    "mysql": [
+      "network",
+      "files"
+    ]
   }
 }
