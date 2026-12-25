@@ -311,7 +311,8 @@ fn test_statements_are_traced() -> ! {
   pool.close()
 }
 
-fn waiter(db: mysql.Conn, out: Channel[String]) {
+fn waiter(db: mysql.Conn, asking: Channel[Bool], out: Channel[String]) {
+  asking.send(true)
   match db.query("select 1", []) {
     ok(_) -> out.send("answered")
     err(e) -> out.send(e.message)
@@ -325,10 +326,14 @@ fn test_closing_a_pool_while_processes_wait() -> ! {
   // One waits, then gives up (its process stops); another waits until
   // the pool closes.
   let out: Channel[String] = channel()
-  let gone = spawn waiter(db, out)
+  let asking: Channel[Bool] = channel()
+  let gone = spawn waiter(db, asking, out)
+  let _ = asking.receive()
   time.sleep(100)
   gone.stop()
-  spawn waiter(db, out)
+  let _ = gone.wait()
+  spawn waiter(db, asking, out)
+  let _ = asking.receive()
   time.sleep(100)
 
   db.close()
