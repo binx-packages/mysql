@@ -313,6 +313,15 @@ db.run("create table {mysql.identifier(table)} (id int)")
 
 **`LOAD DATA LOCAL INFILE` is refused.** With it, a server (or someone pretending to be one) could ask the client for any file it can read. The package never offers it.
 
+**And the compiler checks it.** The SQL of every function here takes only text your program wrote itself, so this doesn't build:
+
+```
+db.query("select * from users where email = '{email}'", [])
+error: this has text that the program didn't write, and `Conn.query` reads it as SQL
+```
+
+A query can still be put together from pieces, as long as each piece is yours: literals, constants, numbers, and `mysql.identifier(name)`, which quotes a name. A function of yours that takes a piece of SQL says so with `@sql(name)` above it. See [Text that is code](https://binx-lang.org/docs/attributes#text-that-is-code).
+
 ## Compared with Go and Rust
 
 | | go-sql-driver/mysql | sqlx (Rust) | this package |

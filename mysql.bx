@@ -177,12 +177,14 @@ type Conn {
 
   // Runs one statement with its values (each `?`; none is NULL) and gives
   // its rows.
+  @sql(sql)
   fn query(self, sql: String, params: List[String?]) -> List[Row]! {
     self.execute(sql, params)?.rows
   }
 
   // Runs one statement and gives its only row: NotFound when it gives none,
   // Conflict when it gives more than one.
+  @sql(sql)
   fn one(self, sql: String, params: List[String?]) -> Row! {
     let rows = self.query(sql, params)?
 
@@ -198,12 +200,14 @@ type Conn {
 
   // Runs one statement with its values and gives how many rows it changed
   // (inserted, updated or deleted).
+  @sql(sql)
   fn exec(self, sql: String, params: List[String?]) -> Int! {
     self.execute(sql, params)?.affected
   }
 
   // Runs an INSERT and gives the AUTO_INCREMENT id it made (the first one,
   // for several rows; 0 for a table without one).
+  @sql(sql)
   fn insert(self, sql: String, params: List[String?]) -> Int! {
     self.execute(sql, params)?.insert_id
   }
@@ -213,6 +217,7 @@ type Conn {
     (migrations, settings), and gives how many rows the last one changed.
     Never put values in this SQL: use query or exec, which send them apart.
   */
+  @sql(sql)
   fn run(self, sql: String) -> Int! {
     match self.link {
       Pooled(box) -> {
@@ -238,6 +243,7 @@ type Conn {
 
   // A statement with its values, prepared, run and freed: values never go
   // into the SQL's text.
+  @sql(sql)
   fn execute(self, sql: String, params: List[String?]) -> Outcome! {
     match self.link {
       Pooled(box) -> {
@@ -321,7 +327,7 @@ type Conn {
 
     if isolation != "" {
       // For the next transaction only.
-      self.run("set transaction isolation level {isolation}")?
+      self.run("set transaction isolation level {one_checked(isolation)}")?
     }
     self.run("start transaction")?
 
@@ -369,6 +375,7 @@ type Conn {
   // Prepares `sql` once on the server, to run it many times with different
   // values. A statement belongs to its connection: on a pool, prepare it on
   // `db.acquire()`.
+  @sql(sql)
   fn prepare(self, sql: String) -> Statement! {
     match self.link {
       Pooled(_) -> return Invalid("mysql: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
@@ -417,6 +424,7 @@ type Conn {
 
 }
 
+@sql(sql)
 private fn execute_now(conn: Conn, sql: String, params: List[String?]) -> Outcome! {
   let st = prepare_now(conn, sql)?
   let out = run_now(st, params) catch e {
@@ -536,6 +544,7 @@ private fn read_from(conn: Conn, buf: Bytes, at: Int, deadline: Int) -> Read! {
   }
 }
 
+@sql(sql)
 private fn prepare_now(conn: Conn, sql: String) -> Statement! {
   // COM_STMT_PREPARE: the statement's number, then a description of each
   // value it takes and each column it gives.
@@ -2233,14 +2242,22 @@ private fn has_int(xs: List[Int], x: Int) -> Bool {
 
 // Text quoted for MySQL, for the settings sent when connecting: ' and \
 // doubled, so a setting can only ever be a value.
+@trusted(sql)
 private fn quoted(text: String) -> String {
   "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+}
+
+// A word that was found in a list of the ones allowed.
+@trusted(sql)
+private fn one_checked(word: String) -> String {
+  word
 }
 
 /*
   A name (a savepoint, a table) quoted for MySQL: `name`, with ` doubled.
   For names that come from outside the program; values never go in SQL.
 */
+@trusted(sql)
 fn identifier(name: String) -> String {
   "`" + name.replace("`", "``") + "`"
 }
