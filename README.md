@@ -298,7 +298,7 @@ let db = mysql.pool(url, 10)?.traced(observe.db_start, observe.db_end)
 
 **Values can't change a query.** Each one travels apart from the SQL, in a prepared statement, so whatever a value contains, it's only ever a value: `x'; drop table users; --` is stored as that text. The package never pastes values into SQL text (Go's `interpolateParams` does, as an option; this package has no such option).
 
-**SQL built from text is still yours to get right.** This is unsafe, as in any language:
+**Never paste a value into the SQL.** That's how SQL injection happens, in any language:
 
 ```
 db.query("select * from users where name = '{name}'", [])      // don't
