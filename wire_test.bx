@@ -657,7 +657,7 @@ fn test_an_error_in_the_middle_of_rows() -> ! {
 
 // Rows whose lengths don't add up, and a server that leaves in the middle:
 // the connection can't be used again.
-fn test_rows_that_break_off() -> ! {
+fn test_long_rows_and_broken_ones() -> ! {
   let col = column("word", 253, 0, 45)
   let prepared = [b([0]) + le32(1) + le16(1) + le16(0) + b([0]) + le16(0), col]
   var filler: List[Byte] = [0, 0, 1]
@@ -675,6 +675,20 @@ fn test_rows_that_break_off() -> ! {
     }
     db.close()
   }
+
+  // One that does add up, in two packets, between two short ones.
+  let short = b([0, 0, 1, 97])
+  var long: List[Byte] = [0, 0, 254, 248, 255, 255, 0, 0, 0, 0, 0]
+  while long.len() < 16777215 {
+    long.push(98)
+  }
+  spawn scripted(l, [[ok_packet()], prepared, [b([1]), col, short, long.to_bytes(), text("bbbb"), short, end_of_rows()]])
+  let big = mysql.connect(url(23341))?
+  let words: List[String] = big.query("select word", [])
+  assert_eq(words.len(), 3)
+  assert_eq(words[1].len(), 16777208)
+  assert_eq(words[2], "a")
+  big.close()
 
   spawn leaves(l, [[ok_packet()], prepared, [b([1]), col, b([0, 0, 1, 97])]])
   let db = mysql.connect(url(23341))?

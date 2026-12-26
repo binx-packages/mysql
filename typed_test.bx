@@ -171,7 +171,7 @@ fn test_what_cant_be_read_says_the_column() -> ! {
   ] {
     said.push(why(row, "a String").replace(" that can't be read as a String, for x", "").split(" holds ")[1])
   }
-  assert_eq(said.join(","), "a TINYINT,a SMALLINT,an INT,a FLOAT,a DOUBLE,a TIMESTAMP,a BIGINT,a MEDIUMINT,a DATE,a TIME,a DATETIME,a BIT,a DECIMAL,text,bytes,JSON")
+  assert_eq(said.join(","), "a TINYINT,a SMALLINT,an INT,a FLOAT,a DOUBLE,a TIMESTAMP,a BIGINT,a MEDIUMINT,a DATE,a TIME,a DATETIME,a BIT,a DECIMAL,text,bytes,{db.is_mariadb() ? "text" : "JSON"}")
   let bit: Bool = db.one("select l from typed_kinds")
   assert(bit)
   let seven: Bool = db.one("select 7") catch e {

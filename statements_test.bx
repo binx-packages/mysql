@@ -58,7 +58,7 @@ private fn n(row: mysql.Row) -> Int {
 
 fn test_a_statement_is_kept_from_its_second_run() -> ! {
   let db = mysql.connect(AT)
-  let q = "select ? + 1 as n"
+  let q = "select cast(? + 1 as signed) as n"
   assert_eq(number(db, q), -1)
   assert_eq(n(db.one(q, ["1"])), 2)
   assert_eq(number(db, q), 0)
@@ -84,7 +84,7 @@ fn test_the_kept_ones_can_be_turned_off() -> ! {
   let db = mysql.connect(AT + "&statement_cache=0")
   assert_eq(db.kept.len(), 0)
   for i in 0..3 {
-    assert_eq(n(db.one("select ? + 0 as n", ["{i}"])), i)
+    assert_eq(n(db.one("select cast(? as signed) as n", ["{i}"])), i)
   }
   db.close()
 }
@@ -139,7 +139,7 @@ fn test_a_table_that_changed() -> ! {
 
 fn test_a_server_that_forgot() -> ! {
   let db = mysql.connect(AT)
-  let q = "select ? + 0 as n"
+  let q = "select cast(? as signed) as n"
   for i in 0..3 {
     let _ = db.query(q, ["{i}"])
   }
@@ -171,7 +171,7 @@ fn test_failures_on_the_way() -> ! {
 
 fn test_two_processes_at_the_same_moment() -> ! {
   let db = mysql.connect(AT)
-  let q = "select ? + 0 as n"
+  let q = "select cast(? as signed) as n"
   for i in 0..3 {
     let _ = db.query(q, ["{i}"])
   }
@@ -274,6 +274,7 @@ fn test_the_parts_of_a_block() {
   assert(block.bool_now(0, 0))
   assert(not block.bool_now(1, 0))
   assert_eq(mysql.Block(mysql.no_columns(), "".to_bytes(), []).size(), 0)
+  assert_eq(mysql.type_name(mysql.Columns(1, Bytes.from_list([245, 0]) ?? "".to_bytes()), 0), "JSON")
   match mysql.moment_at("".to_bytes(), 0, 0) {
     none -> {}
     some(_) -> panic("a zero date isn't a moment")
@@ -285,7 +286,7 @@ fn test_the_parts_of_a_block() {
 // More rows than one read brings: some of them arrive cut in two.
 fn test_many_rows() -> ! {
   let db = mysql.connect(AT)
-  let _ = db.run("set session cte_max_recursion_depth = 20000") catch mariadb { 0 }
+  let _ = db.run(if db.is_mariadb() { "set session max_recursive_iterations = 20000" } else { "set session cte_max_recursion_depth = 20000" })
   for _ in 0..3 {
     let all: List[Int] = db.query("with recursive t as (select 1 as n union all select n + 1 from t where n < 20000) select n from t")
     assert_eq(all.len(), 20000)
@@ -298,6 +299,12 @@ fn test_many_rows() -> ! {
 
 fn test_a_row_in_several_packets() -> ! {
   let db = mysql.connect(AT)
+  if db.is_mariadb() {
+    // Its largest packet is 16 MB unless it's set up otherwise (wire_test.bx
+    // has such a row too).
+    db.close()
+    return
+  }
   let long = 16777300
   let rows = db.query("select n, repeat('a', case n when 2 then {long} else 3 end) as word from (select 1 as n union select 2 union select 3) t order by n", [])
   assert_eq(rows.len(), 3)
