@@ -2282,12 +2282,12 @@ type Block {
     self.at[row * self.cols.count + column]
   }
 
-  // How every value of a column can be read: 1 with int_now, 3 with
+  // How every value of a column can be read: 1 with int_now, 4 with
   // float_now; 0 for no such way (a BIGINT UNSIGNED can be too large).
   fn direct(self, column: Int) -> Int {
     let t = self.cols.kind(column)
     if t == 4 or t == 5 {
-      return 3
+      return 4
     }
     whole(t) and (t != 8 or not self.cols.unsigned(column)) ? 1 : 0
   }
