@@ -9,11 +9,18 @@ binx add github.com/binx-packages/mysql
 ```
 import mysql
 
+type City {
+  name: String
+  population: Int
+}
+
 fn main() -> ! {
   let db = mysql.connect("mysql://binx:secret@localhost:3306/shop")
 
-  for row in db.query("select name, population from cities where province = ?", ["QC"]) {
-    print("{row.string("name") ?? "?"}: {row.int("population") ?? 0}")
+  let province = "QC"
+  let cities: List[City] = db.query("select name, population from cities where province = {province}")
+  for c in cities {
+    print("{c.name}: {c.population}")
   }
 
   db.close()
@@ -23,6 +30,7 @@ fn main() -> ! {
 What it does, in short:
 
 - **Every password login** MySQL and MariaDB use: `caching_sha2_password` (MySQL 8's default, fast login included), `mysql_native_password`, `sha256_password`, and `mysql_clear_password` over TLS only. TLS with certificates always checked.
+- **Rows that fill your own types**, and SQL compared with your migrations [when it compiles](https://github.com/binx-lang/compiler/blob/main/docs/databases.md#sql-checked-when-it-compiles).
 - **Queries** whose values can't become SQL (no SQL injection), **transactions** that can't be left open, **prepared statements** with binary results.
 - **A pool** that many processes share, which replaces broken connections and never loses one.
 - **Several servers** in one address (a primary and its replicas), and **shards**: rows spread over databases by a key.
@@ -79,6 +87,7 @@ Settings after the `?`:
 | `allow_public_key_retrieval` | `no` | `yes`: without TLS or a key file, ask the server for its key. A man in the middle could answer with his own: use only on a network you trust. |
 | `connect_timeout` | none | Seconds to wait for the connection and the login, as in the `mysql` client. |
 | `timeout` | none | Milliseconds to wait for each answer; past it, the statement is stopped. See [time limits](#time-limits-and-cancelling). |
+| `statement_cache` | `100` | How many queries a connection remembers: one that runs again isn't read and planned again by the server. `0` turns it off, for a program between you and the server that shares connections. MySQL keeps at most 16,382 statements for all its connections (`max_prepared_stmt_count`). |
 | `application_name` | `binx` | The connection's `program_name`, shown in `performance_schema.session_connect_attrs`. |
 | `connection_attributes` | none | Your own attributes for that table, as `name:value` pairs separated by commas: `team:billing,region:qc`. |
 | `client_found_rows` | `no` | `yes`: `exec` counts the rows an `UPDATE` matched, even those it left unchanged. |
@@ -106,6 +115,17 @@ Text is UTF-8 throughout (`utf8mb4`: emoji included), and the connection's time 
 
 ## Queries
 
+Say which type you want, and the rows fill it. The values go inside the SQL and are sent apart from it, so they can't become SQL:
+
+```
+let users: List[User] = db.query("select id, name, city from users where city = {city}")
+let user: User = db.one("select id, name, city from users where id = {id}")
+let count: Int = db.one("select count(*) from users")
+db.exec("update users set name = {name} where id = {id}")
+```
+
+A column that can be NULL goes in a field with a `?`; a NULL anywhere else is a failure that names the column. [Databases](https://github.com/binx-lang/compiler/blob/main/docs/databases.md) has every rule. Below, the same functions with rows and values handled by hand.
+
 | Function | Gives |
 |---|---|
 | `db.query(sql, values) -> List[mysql.Row]!` | The rows of one statement. |
@@ -114,7 +134,7 @@ Text is UTF-8 throughout (`utf8mb4`: emoji included), and the connection's time 
 | `db.insert(sql, values) -> Int!` | Runs an `INSERT`, and gives the `AUTO_INCREMENT` id it made. |
 | `db.run(sql) -> Int!` | Runs SQL without values: one statement, or several separated by `;` (migrations). How many rows the last one changed. |
 
-**Values** go in a list, matched to each `?` in the SQL. They're text, like PHP's PDO: write numbers as `"{n}"`, and `none` for NULL. The server converts them to the column's type.
+**Values** can also go in a list, matched to each `?` in the SQL. They're text, like PHP's PDO: write numbers as `"{n}"`, and `none` for NULL. The server converts them to the column's type.
 
 ```
 let id = db.insert("insert into users (name, age, city) values (?, ?, ?)", ["Ana", "{age}", none])
@@ -175,7 +195,7 @@ find.release()
 | `statement.apply(values)` | How many rows it changed. |
 | `statement.release()` | Frees it on the server. |
 
-A statement belongs to the connection that prepared it. On a pool, take one connection with `acquire` first. (`query`, `one`, `exec` and `insert` prepare, run and free a statement each time, which is what keeps their values apart from the SQL.)
+A statement belongs to the connection that prepared it. On a pool, take one connection with `acquire` first. (`query`, `one`, `exec` and `insert` do this by themselves for a statement that repeats: see `statement_cache`.)
 
 ## The pool
 
@@ -330,6 +350,9 @@ A query can still be put together from pieces, as long as each piece is yours: l
 | Password over RSA without TLS, key from a file or the server | ✅ | ❌ | ✅ |
 | TLS, client certificates | ✅ | ✅ | ✅ |
 | Prepared statements, binary rows | ✅ | ✅ | ✅ |
+| Repeated queries prepared once, by itself | ❌ | ✅ | ✅ |
+| Rows that fill a type | by hand (`Scan`) | ✅ | ✅ |
+| SQL checked when it compiles | ❌ | ✅, with a live database or a file saved from one | ✅, from the migrations |
 | Several statements in `run`, procedures | ✅ | ✅ | ✅ |
 | Last insert id, rows changed | ✅ | ✅ | ✅ |
 | Transactions, isolation levels, savepoints | ✅ | ✅ | ✅ |
