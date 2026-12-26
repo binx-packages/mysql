@@ -48,7 +48,7 @@ fn test_dates_and_times_with_their_fractions() {
   assert_eq(mysql.date_text(day, 0, 4, true, 0), "1000-01-02")
   assert_eq(mysql.date_text(b([231, 3, 1, 2]), 0, 4, true, 0), "0999-01-02")
   assert_eq(mysql.date_text(day, 0, 0, false, 3), "0000-00-00 00:00:00.000")
-  assert_eq(mysql.time_text(day, 0, 0, 2), "00:00:00.00")
+  assert_eq(mysql.clock_text(day, 0, 0, 2), "00:00:00.00")
   assert_eq(mysql.fraction(5, 6, true), ".000005")
   assert_eq(mysql.fraction(5, 39, true), ".000005")
   assert_eq(mysql.fraction(0, 39, false), "")

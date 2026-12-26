@@ -39,6 +39,7 @@
 
 import crypto
 import fs
+import json
 import math
 import net
 import process
@@ -178,6 +179,8 @@ type Conn {
   // Runs one statement with its values (each `?`; none is NULL) and gives
   // its rows.
   @sql(sql)
+  @values(params, mysql)
+  @fills
   fn query(self, sql: String, params: List[String?]) -> List[Row]! {
     self.execute(sql, params)?.rows
   }
@@ -185,6 +188,8 @@ type Conn {
   // Runs one statement and gives its only row: NotFound when it gives none,
   // Conflict when it gives more than one.
   @sql(sql)
+  @values(params, mysql)
+  @fills
   fn one(self, sql: String, params: List[String?]) -> Row! {
     let rows = self.query(sql, params)?
 
@@ -201,6 +206,7 @@ type Conn {
   // Runs one statement with its values and gives how many rows it changed
   // (inserted, updated or deleted).
   @sql(sql)
+  @values(params, mysql)
   fn exec(self, sql: String, params: List[String?]) -> Int! {
     self.execute(sql, params)?.affected
   }
@@ -208,6 +214,7 @@ type Conn {
   // Runs an INSERT and gives the AUTO_INCREMENT id it made (the first one,
   // for several rows; 0 for a table without one).
   @sql(sql)
+  @values(params, mysql)
   fn insert(self, sql: String, params: List[String?]) -> Int! {
     self.execute(sql, params)?.insert_id
   }
@@ -704,6 +711,7 @@ type Statement {
   cols: List[Column]
 
   // Runs the statement with these values, and gives its rows.
+  @fills
   fn fetch(self, params: List[String?]) -> List[Row]! {
     run_statement(self, params)?.rows
   }
@@ -1807,10 +1815,99 @@ type Row {
         if s.starts_with("0000-00-00") {
           let _ = wrong(name, s, "a date (MySQL's zero date isn't one)")
         }
-        let iso = if s.len() == 10 { s + " 00:00:00" } else { s }
-        time.parse(iso) catch bad { wrong_time(name, s) }
+        moment(s) ?? wrong_time(name, s)
       }
     }
+  }
+
+  // ---------------------------------------------- by place, to fill a type
+
+  // Where the column `name` is; -1 when the row has none.
+  fn place(self, name: String) -> Int {
+    self.index[name] ?? -1
+  }
+
+  fn is_null(self, i: Int) -> Bool {
+    match self.values[i] {
+      some(_) -> false
+      none -> true
+    }
+  }
+
+  // Column `i` as each type: none for NULL, and for a value that isn't one.
+  fn string_at(self, i: Int) -> String? {
+    match self.values[i] {
+      none -> none
+      some(v) -> v.to_string()
+    }
+  }
+
+  fn int_at(self, i: Int) -> Int? {
+    match self.string_at(i) {
+      none -> none
+      some(s) -> s.to_int()
+    }
+  }
+
+  fn float_at(self, i: Int) -> Float? {
+    match self.string_at(i) {
+      none -> none
+      some(s) -> s.to_float()
+    }
+  }
+
+  fn decimal_at(self, i: Int) -> Decimal? {
+    match self.string_at(i) {
+      none -> none
+      some(s) -> s.to_decimal()
+    }
+  }
+
+  fn bool_at(self, i: Int) -> Bool? {
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        // BIT(1) comes as one byte, 0 or 1; a BOOLEAN as "0" or "1".
+        if v.len() != 1 {
+          return none
+        }
+        let b = v.byte(0)
+        if self.cols[i].kind == 16 {
+          return b != 0
+        }
+        b == 48 or b == 49 ? b == 49 : none
+      }
+    }
+  }
+
+  fn bytes_at(self, i: Int) -> Bytes? {
+    self.values[i]
+  }
+
+  fn time_at(self, i: Int) -> time.Time? {
+    match self.string_at(i) {
+      none -> none
+      some(s) -> moment(s)
+    }
+  }
+
+  // JSON text, for a list, a Map or a type of yours: a JSON column as it is.
+  fn json_at(self, i: Int) -> String? {
+    self.string_at(i)
+  }
+
+  // Why column `i` can't fill `field`. It doesn't say what the value is:
+  // messages end up in logs, and it could be a password.
+  fn refused(self, i: Int, field: String, want: String) -> ! {
+    let column = json.encode(self.names[i])
+    if self.is_null(i) {
+      return Failed("mysql: column {column} is empty (NULL) in a row, and {field} must have a value")
+    }
+    return Failed("mysql: column {column} holds {type_name(self.cols[i])} that can't be read as {want}, for {field}")
+  }
+
+  fn missing(self, name: String, field: String) -> ! {
+    return Failed("mysql: the query gives no column \"{name}\", which {field} needs (it gives {self.names.join(", ")})")
   }
 
   // The names of the row's columns, in order.
@@ -1823,6 +1920,44 @@ type Row {
       some(i) -> i
       none -> panic("mysql: no column \"{name}\" in this row (its columns: {self.names.join(", ")})")
     }
+  }
+}
+
+// The moment a DATETIME, TIMESTAMP or DATE says, as UTC; none when it isn't
+// one BinX can hold.
+private fn moment(s: String) -> time.Time? {
+  let iso = if s.len() == 10 { s + " 00:00:00" } else { s }
+  match time.parse(iso) {
+    ok(t) -> t
+    err(_) -> none
+  }
+}
+
+// A moment as MySQL reads it, in UTC as the connection is. A fraction of a
+// second only when there is one: MySQL rounds it to what the column keeps.
+fn time_text(t: time.Time) -> String {
+  let u = t.utc()
+  u.format(u.nanosecond() == 0 ? "YYYY-MM-DD HH:mm:ss" : "YYYY-MM-DD HH:mm:ss.SSSSSS")
+}
+
+// What a column's type is called in a message.
+private fn type_name(c: Column) -> String {
+  match c.kind {
+    1 -> "a TINYINT"
+    2 -> "a SMALLINT"
+    3 -> "an INT"
+    4 -> "a FLOAT"
+    5 -> "a DOUBLE"
+    7 -> "a TIMESTAMP"
+    8 -> "a BIGINT"
+    9 -> "a MEDIUMINT"
+    10 -> "a DATE"
+    11 -> "a TIME"
+    12 -> "a DATETIME"
+    16 -> "a BIT"
+    245 -> "JSON"
+    246 -> "a DECIMAL"
+    _ -> c.charset == 63 ? "bytes" : "text"
   }
 }
 
@@ -1929,7 +2064,7 @@ private fn binary_row(p: Bytes, cols: List[Column]) -> List[Bytes?] {
       at += 1 + n
     } else if t == 11 {
       let n = p.byte(at)
-      out.push(time_text(p, at + 1, n, c.decimals).to_bytes())
+      out.push(clock_text(p, at + 1, n, c.decimals).to_bytes())
       at += 1 + n
     } else {
       // DECIMAL, strings, BLOBs, JSON, BIT, ENUM, SET: length-prefixed.
@@ -1974,7 +2109,7 @@ private fn date_text(p: Bytes, at: Int, n: Int, date_only: Bool, digits: Int) ->
 }
 
 // A binary TIME (0, 8 or 12 bytes): hours past 24 and negative ones too.
-private fn time_text(p: Bytes, at: Int, n: Int, digits: Int) -> String {
+private fn clock_text(p: Bytes, at: Int, n: Int, digits: Int) -> String {
   if n == 0 {
     return "00:00:00" + fraction(0, digits, false)
   }

@@ -1,0 +1,209 @@
+/*
+  Rows that fill a type, and values written inside the SQL, against the
+  real server (./test.sh).
+*/
+
+import mysql
+import time
+
+let URL = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+
+type Address {
+  street: String
+  city: String
+}
+
+type Customer {
+  id: Int
+  name: String
+  city: String?
+  balance: Decimal
+  rate: Float
+  active: Bool
+  joined: time.Time
+  photo: Bytes?
+  tags: List[String]
+  home: Address?
+  level: Int = 7
+}
+
+type Named {
+  name: String
+}
+
+private fn table(db: mysql.Conn) -> ! {
+  let _ = db.run("""
+    create temporary table typed_customers (id bigint auto_increment primary key, name varchar(100) not null,
+      city varchar(100), balance decimal(12, 2), rate double, active boolean, joined datetime(6),
+      photo blob, tags json, home json)
+    """)
+}
+
+private fn ana(db: mysql.Conn) -> Int! {
+  let name = "Ana"
+  let city: String? = "Montréal"
+  let balance = 12.50.to_decimal() ?? 0
+  let joined = time.date_time(2026, 12, 26, 10, 30, 0)
+  let photo = Bytes.from_list([97, 0, 255])
+  let tags = ["admin", "says \"hi\"", "a,b"]
+  let home = Address("Rue Rachel", "Montréal")
+  db.insert("insert into typed_customers (name, city, balance, rate, active, joined, photo, tags, home) values ({name}, {city}, {balance}, {2.5}, {true}, {joined}, {photo}, {tags}, {home})")
+}
+
+fn test_rows_fill_a_type() -> ! {
+  let db = mysql.connect(URL)
+  table(db)
+  assert_eq(ana(db), 1)
+  let all: List[Customer] = db.query("select * from typed_customers")
+  let c = all[0]
+  assert_eq(c.name, "Ana")
+  assert_eq(c.city ?? "", "Montréal")
+  assert_eq("{c.balance}", "12.50")
+  assert_eq(c.rate, 2.5)
+  assert(c.active)
+  assert_eq(c.joined.iso(), "2026-12-26T10:30:00Z")
+  assert_eq((c.photo ?? "".to_bytes()).hex(), "6100ff")
+  assert_eq(c.tags, ["admin", "says \"hi\"", "a,b"])
+  match c.home {
+    some(h) -> assert_eq(h, Address("Rue Rachel", "Montréal"))
+    none -> assert(false)
+  }
+  assert_eq(c.level, 7)
+
+  let find = db.prepare("select * from typed_customers where id = ?")
+  let again: List[Customer] = find.fetch(["{c.id}"])
+  assert_eq(again, all)
+  db.close()
+}
+
+fn test_one_row() -> ! {
+  let db = mysql.connect(URL)
+  table(db)
+  let _ = ana(db)
+  let who = "Ana"
+  let found: Named = db.one("select name from typed_customers where name = {who}")
+  assert_eq(found.name, "Ana")
+  let other: Named? = db.one("select name from typed_customers where name = {"nobody"}")
+  match other {
+    some(_) -> assert(false)
+    none -> {}
+  }
+  let count: Int = db.one("select count(*) from typed_customers")
+  assert_eq(count, 1)
+  let empty: String? = db.one("select null")
+  assert_eq(empty ?? "null", "null")
+
+  // A change, with times that have a fraction of a second.
+  let later = time.from_unix_ms(1_782_500_000_250)
+  let away = false
+  assert_eq(db.exec("update typed_customers set joined = {later}, active = {away} where name = {who}"), 1)
+  let c: Customer = db.one("select * from typed_customers limit {1}")
+  assert_eq(c.joined.unix_ms(), 1_782_500_000_250)
+  assert(not c.active)
+  db.close()
+}
+
+fn test_lists_and_nothing() -> ! {
+  let db = mysql.connect(URL)
+  let ids = [2, 3, 9]
+  let none_of: List[Int] = []
+  let least = 3
+  let some_of: List[Int] = db.query("select n from (select 1 n union select 2 union select 3) t where n in ({ids}) and n not in ({none_of}) and n >= {least}")
+  assert_eq(some_of, [3])
+  let nothing: List[Int] = db.query("select n from (select 1 n union select 2) t where n in ({none_of})")
+  assert_eq(nothing, [])
+  let names = ["b", "c'"]
+  let texts: List[String] = db.query("select c from (select 'a' c union select 'b') t where c in ({names})")
+  assert_eq(texts, ["b"])
+  let days = [time.date(2026, 6, 24)]
+  let moments: List[time.Time] = db.query("select d from (select cast('2026-06-24' as datetime) d) t where d in ({days})")
+  assert_eq(moments.len(), 1)
+  let sent: Int = db.one("select json_length({days})")
+  assert_eq(sent, 1)
+  let city: String? = none
+  let all: List[String] = db.query("select c from (select 'Laval' c union select 'Gatineau') t where {city} is null or c = {city}")
+  assert_eq(all.len(), 2)
+  db.close()
+}
+
+fn test_a_value_is_never_sql() -> ! {
+  let db = mysql.connect(URL)
+  table(db)
+  let evil = "\\'); drop table typed_customers; --"
+  let _ = db.insert("insert into typed_customers (name) values ({evil})")
+  let back: String = db.one("select name from typed_customers")
+  assert_eq(back, evil)
+  db.close()
+}
+
+private fn why(row: mysql.Row, want: String) -> String {
+  row.refused(0, "x", want) catch e {
+    return e.message
+  }
+  ""
+}
+
+fn test_what_cant_be_read_says_the_column() -> ! {
+  let db = mysql.connect(URL)
+  let empty: Named = db.one("select null as name") catch e {
+    assert_eq(e.message, "mysql: column \"name\" is empty (NULL) in a row, and Named.name must have a value")
+    Named("")
+  }
+  assert_eq(empty.name, "")
+  let missing: Named = db.one("select t.* from (select 1 as id, 2 as age) t") catch e {
+    assert_eq(e.message, "mysql: the query gives no column \"name\", which Named.name needs (it gives id, age)")
+    Named("")
+  }
+  assert_eq(missing.name, "")
+  let _ = db.run("""
+    create temporary table typed_kinds (a tinyint, b smallint, c int, d float, e double, f timestamp null, g bigint,
+      h mediumint, i date, j time, k datetime, l bit(1), m decimal(5, 2), n text, o blob, p json)
+    """)
+  let _ = db.run("insert into typed_kinds values (1, 1, 1, 1, 1, now(), 1, 1, now(), now(), now(), b'1', 1, 'a', 'b', '[]')")
+  var said: List[String] = []
+  for row in [
+    db.one("select a from typed_kinds"), db.one("select b from typed_kinds"), db.one("select c from typed_kinds"),
+    db.one("select d from typed_kinds"), db.one("select e from typed_kinds"), db.one("select f from typed_kinds"),
+    db.one("select g from typed_kinds"), db.one("select h from typed_kinds"), db.one("select i from typed_kinds"),
+    db.one("select j from typed_kinds"), db.one("select k from typed_kinds"), db.one("select l from typed_kinds"),
+    db.one("select m from typed_kinds"), db.one("select n from typed_kinds"), db.one("select o from typed_kinds"),
+    db.one("select p from typed_kinds"),
+  ] {
+    said.push(why(row, "a String").replace(" that can't be read as a String, for x", "").split(" holds ")[1])
+  }
+  assert_eq(said.join(","), "a TINYINT,a SMALLINT,an INT,a FLOAT,a DOUBLE,a TIMESTAMP,a BIGINT,a MEDIUMINT,a DATE,a TIME,a DATETIME,a BIT,a DECIMAL,text,bytes,JSON")
+  let bit: Bool = db.one("select l from typed_kinds")
+  assert(bit)
+  let seven: Bool = db.one("select 7") catch e {
+    false
+  }
+  assert(not seven)
+  let long: Bool = db.one("select 'yes'") catch e {
+    false
+  }
+  assert(not long)
+  let bad: time.Time = db.one("select 'no'") catch e {
+    time.from_unix(0)
+  }
+  assert_eq(bad.unix(), 0)
+  db.close()
+}
+
+// Every column may be empty.
+type Blank {
+  a: String?
+  b: Int?
+  c: Float?
+  d: Decimal?
+  e: Bool?
+  f: Bytes?
+  g: time.Time?
+  h: List[Int]?
+}
+
+fn test_every_column_empty() -> ! {
+  let db = mysql.connect(URL)
+  let b: Blank = db.one("select null as a, null as b, null as c, null as d, null as e, null as f, null as g, null as h")
+  assert_eq(b, Blank(none, none, none, none, none, none, none, none))
+  db.close()
+}
