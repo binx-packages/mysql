@@ -38,6 +38,7 @@
 */
 
 import crypto
+import gzip
 import fs
 import json
 import math
@@ -133,6 +134,11 @@ type Conn {
   // Who hears about each statement (see `traced`): none for nobody.
   tracer: Tracer?
 
+  // The statements the server keeps for it, in groups. Each group is one
+  // message in a channel, which every copy of the connection takes, reads
+  // and puts back.
+  kept: List[Channel[Kept]]
+
   // The server's version, as it says it: "8.4.3", "11.4.4-MariaDB".
   fn server_version(self) -> String {
     self.version
@@ -180,27 +186,30 @@ type Conn {
   // its rows.
   @sql(sql)
   @values(params, mysql)
-  @fills
+  @fills(blocks)
   fn query(self, sql: String, params: List[String?]) -> List[Row]! {
-    self.execute(sql, params)?.rows
+    self.execute(sql, params)?.rows()
   }
 
   // Runs one statement and gives its only row: NotFound when it gives none,
   // Conflict when it gives more than one.
   @sql(sql)
   @values(params, mysql)
-  @fills
+  @fills(one_block)
   fn one(self, sql: String, params: List[String?]) -> Row! {
-    let rows = self.query(sql, params)?
+    only(self.execute(sql, params)?)?.rows()[0]
+  }
 
-    if rows.len() == 0 {
-      return NotFound("mysql: the query gave no row")
-    }
-    if rows.len() > 1 {
-      return Conflict("mysql: the query gave {rows.len()} rows, and one was expected")
-    }
+  // The rows of `query` and of `one` as the server sent them, for the code
+  // that fills a type of yours (`let users: List[User] = db.query(...)`).
+  @sql(sql)
+  fn blocks(self, sql: String, params: List[String?]) -> List[Block]! {
+    self.execute(sql, params)?.blocks
+  }
 
-    rows[0]
+  @sql(sql)
+  fn one_block(self, sql: String, params: List[String?]) -> List[Block]! {
+    only(self.execute(sql, params)?)?.blocks
   }
 
   // Runs one statement with its values and gives how many rows it changed
@@ -240,7 +249,7 @@ type Conn {
     }
 
     let t = trace_start(self, sql)
-    let out = command(self, octets([3]) + sql.to_bytes(), false) catch e {
+    let out = command(self, octets([3]) + sql.to_bytes()) catch e {
       trace_failed(self, t, e)
       return e
     }
@@ -248,8 +257,8 @@ type Conn {
     out.affected
   }
 
-  // A statement with its values, prepared, run and freed: values never go
-  // into the SQL's text.
+  // A statement with its values, which never go into the SQL's text: the
+  // server prepares it, then runs it with them.
   @sql(sql)
   fn execute(self, sql: String, params: List[String?]) -> Outcome! {
     match self.link {
@@ -270,7 +279,7 @@ type Conn {
       trace_failed(self, t, e)
       return e
     }
-    trace_done(self, t, out.rows.len())
+    trace_done(self, t, out.count())
     out
   }
 
@@ -356,7 +365,7 @@ type Conn {
     }
 
     // COM_PING answers with an OK that carries the server's status.
-    let out = command(self, octets([14]), false)?
+    let out = command(self, octets([14]))?
     if out.status & 1 != 0 { "transaction" } else { "idle" }
   }
 
@@ -374,7 +383,7 @@ type Conn {
       }
       _ -> {}
     }
-    command(self, octets([14]), false)?
+    command(self, octets([14]))?
   }
 
   // ---------------------------------------------------------------- statements
@@ -431,8 +440,68 @@ type Conn {
 
 }
 
+/*
+  A statement seen for the first time is prepared, run and freed. The second
+  time the server keeps it, and from then on only its number and the values
+  travel: one trip instead of two, and nothing to read and plan again.
+  `?statement_cache=0` in the address turns this off.
+*/
 @sql(sql)
 private fn execute_now(conn: Conn, sql: String, params: List[String?]) -> Outcome! {
+  if conn.kept.len() == 0 {
+    return execute_once(conn, sql, params)
+  }
+
+  let group = group_for(conn.kept, sql)
+  var kept = Kept()
+  match group.receive_within(0).value() {
+    some(k) -> kept = k
+    // Another process that uses this connection has it right now.
+    none -> return execute_once(conn, sql, params)
+  }
+
+  let at = kept.find(sql)
+  if at < 0 {
+    // The first time.
+    kept.add(sql, conn.cfg.statement_cache / conn.kept.len())
+    group.send(kept)
+    return execute_once(conn, sql, params)
+  }
+
+  let plan = kept.plans[at]
+  let old = kept.closing
+  kept.closing = []
+  group.send(kept)
+
+  if old.len() > 0 {
+    conn.link.send(closed(old))?
+  }
+
+  if plan.id == 0 {
+    let st = prepare_now(conn, sql)?
+    learned(group, Plan(sql, st.id, st.params))
+    return run_with(st, params, no_known())
+  }
+
+  let st = Statement(conn, plan.id, sql, plan.params)
+  let out = run_with(st, params, plan.known) catch e {
+    // The server no longer has it, or can't use it as it is (nothing ran):
+    // it's forgotten, and runs as if it were new.
+    let code = e.fields["code"] ?? ""
+    if code == "1243" or code == "1615" {
+      learned(group, Plan(sql))
+      return execute_once(conn, sql, params)
+    }
+    return e
+  }
+  if out.known.defs != plan.known.defs {
+    learned(group, Plan(sql, plan.id, plan.params, out.known))
+  }
+  out
+}
+
+@sql(sql)
+private fn execute_once(conn: Conn, sql: String, params: List[String?]) -> Outcome! {
   let st = prepare_now(conn, sql)?
   let out = run_now(st, params) catch e {
     // Freed even after a failure, unless the connection is gone.
@@ -446,24 +515,26 @@ private fn execute_now(conn: Conn, sql: String, params: List[String?]) -> Outcom
   out
 }
 
-// Sends one command and reads its whole answer: the rows of its first
-// result (text, or the binary form of a prepared statement), and what
-// the last result changed.
-private fn command(conn: Conn, body: Bytes, binary: Bool) -> Outcome! {
+// Sends one command and reads its whole answer, for what it changed.
+private fn command(conn: Conn, body: Bytes) -> Outcome! {
   conn.link.send(packet(0, body))?
-  answer(conn, binary)
+  answer(conn, false, no_known())
 }
 
-// Reads the answer to a command: result sets, then OK, or an error.
-private fn answer(conn: Conn, binary: Bool) -> Outcome! {
+/*
+  Reads the answer to a command: result sets, then OK, or an error. Gives the
+  rows of the first result, and what the last one changed.
+
+  `rows`: it's a prepared statement's, whose rows are read. (Text rows are
+  only passed over: `run` gives none.) `known`: its columns as they were the
+  last time.
+*/
+private fn answer(conn: Conn, rows: Bool, known: Known) -> Outcome! {
   let deadline = after(conn.cfg.timeout)
   var buf = empty()
   var at = 0
-  var rows: List[Row] = []
+  var out = Outcome([], 0, 0, 0, known)
   var taken = false
-  var affected = 0
-  var insert_id = 0
-  var status = 0
 
   while true {
     let first = read_from(conn, buf, at, deadline)?
@@ -477,77 +548,211 @@ private fn answer(conn: Conn, binary: Bool) -> Outcome! {
 
     if p.byte(0) == 0 {
       let ok = ok_packet(p)
-      affected = ok.affected
-      insert_id = ok.insert_id
-      status = ok.status
+      out.affected = ok.affected
+      out.insert_id = ok.insert_id
+      out.status = ok.status
     } else {
       // A result set: its columns, then rows until an OK (0xFE).
       let count = lenenc(p, 0).value
-      var cols: List[Column] = []
-      for i in 0..count {
-        let c = read_from(conn, buf, at, deadline)?
-        buf = c.buf
-        at = c.at
-        cols.push(column_of(c.payload))
+      var cols = no_columns()
+
+      let same = out.known.defs
+      if not taken and same.len() > 0 and buf.len() - at >= same.len() and out.known.cols.count == count and buf.slice(at, at + same.len()) == same {
+        cols = out.known.cols
+        at += same.len()
+      } else {
+        let start = at
+        let whole = buf
+        var defs: List[Bytes] = []
+        for _ in 0..count {
+          let c = read_from(conn, buf, at, deadline)?
+          buf = c.buf
+          at = c.at
+          defs.push(c.payload)
+        }
+        cols = columns_of(defs)
+        if not taken {
+          // To know them the next time, when they came in one piece.
+          out.known = Known(if buf == whole { buf.slice(start, at) } else { empty() }, cols)
+        }
       }
 
-      var names: List[String] = []
-      var index: Map[String, Int] = {}
-      for i in 0..cols.len() {
-        names.push(cols[i].name)
-        index[cols[i].name] = i
-      }
-
-      var these: List[Row] = []
+      let wanted = rows and not taken ? cols : no_columns()
       while true {
-        let r = read_from(conn, buf, at, deadline)?
-        buf = r.buf
-        at = r.at
-        let q = r.payload
+        var got = Rows()
+        got.read(buf, at, wanted)
+        at = got.next
+        if got.at.len() > 0 {
+          out.blocks.push(Block(wanted, buf, got.at))
+        }
 
-        if q.byte(0) == 254 and q.len() < 16777215 {
-          let ok = ok_packet(q)
-          status = ok.status
+        if got.stop == HUGE {
+          // A row of 16 MB or more, in several packets.
+          let big = read_from(conn, buf, at, deadline)?
+          buf = big.buf
+          at = big.at
+          var one = Rows()
+          one.values(big.payload, 0, big.payload.len(), wanted)
+          if one.stop == BROKEN {
+            return malformed()
+          }
+          if one.at.len() > 0 {
+            out.blocks.push(Block(wanted, big.payload, one.at))
+          }
+        } else if got.stop == OVER {
           break
+        } else if got.stop == BROKEN {
+          return malformed()
+        } else {
+          buf = more_from(conn, buf, at, deadline)?
+          at = 0
         }
-        if q.byte(0) == 255 {
-          return server_error(q)
-        }
-
-        let values = if binary { binary_row(q, cols) } else { text_row(q, cols.len()) }
-        these.push(Row(names, index, cols, values))
       }
 
-      // The first result's rows are the answer (a procedure's CALL ends
-      // with one more result, the OK).
-      if not taken {
-        rows = these
-        taken = true
+      let end = read_from(conn, buf, at, deadline)?
+      buf = end.buf
+      at = end.at
+      if end.payload.byte(0) == 255 {
+        return server_error(end.payload)
       }
+      out.status = ok_packet(end.payload).status
+      taken = true
     }
 
-    // More results follow (several statements, a procedure).
-    if status & 8 == 0 {
+    // More results follow (several statements, a procedure): the first
+    // one's rows are the answer (a procedure's CALL ends with an OK).
+    if out.status & 8 == 0 {
       break
     }
   }
 
-  Outcome(rows, affected, insert_id, status)
+  out
+}
+
+private fn malformed() -> Outcome! {
+  Unavailable("mysql: the server sent a malformed row", {"broken": "yes"})
+}
+
+// Why `Rows.read` stopped: it needs more bytes, the rows are over, the next
+// one comes in several packets, or a row's lengths don't add up.
+let MORE = 0
+let OVER = 1
+let HUGE = 2
+let BROKEN = 3
+
+// Where each value of the rows in a piece starts; -1 for NULL.
+type Rows {
+  at: List[Int] = []
+
+  // After the last whole row read.
+  next: Int = 0
+  stop: Int = 0
+
+  // Reads the rows that follow each other from `from` on.
+  var fn read(self, buf: Bytes, from: Int, cols: Columns) {
+    let end = buf.len()
+    var at = from
+    self.stop = MORE
+
+    while end - at >= 5 {
+      let n = buf.int32_le(at) & 16777215
+      let kind = buf.byte(at + 4)
+      if n == 16777215 {
+        self.stop = HUGE
+        break
+      }
+      if kind == 254 or kind == 255 {
+        self.stop = OVER
+        break
+      }
+
+      let next = at + 4 + n
+      if next > end {
+        break
+      }
+      if cols.count > 0 {
+        self.values(buf, at + 4, next, cols)
+        if self.stop == BROKEN {
+          break
+        }
+      }
+      at = next
+    }
+
+    self.next = at
+  }
+
+  // One row of the binary protocol, from `start` to `end`: a zero, a bitmap
+  // of NULLs (offset by 2 bits), then each value in its type's form.
+  var fn values(self, p: Bytes, start: Int, end: Int, cols: Columns) {
+    var at = start + 1 + (cols.count + 9) / 8
+
+    for i in 0..cols.count {
+      if at > end {
+        break
+      }
+      let bit = i + 2
+      if p.byte(start + 1 + bit / 8) & (1 << (bit % 8)) != 0 {
+        self.at.push(-1)
+        continue
+      }
+
+      self.at.push(at)
+      let t = cols.kind(i)
+      if t == 3 or t == 9 or t == 4 {
+        at += 4
+      } else if t == 8 or t == 5 {
+        at += 8
+      } else if t == 1 {
+        at += 1
+      } else if t == 2 or t == 13 {
+        at += 2
+      } else if at == end {
+        // No room for its length.
+        at += 1
+      } else if t == 7 or t == 10 or t == 12 or t == 11 {
+        at += 1 + p.byte(at)
+      } else if p.byte(at) < 251 {
+        at += 1 + p.byte(at)
+      } else if at + 9 > end {
+        at = end + 1
+      } else {
+        let len = lenenc(p, at)
+        at = len.next + len.value
+      }
+    }
+
+    if at != end and cols.count > 0 {
+      self.stop = BROKEN
+    }
+  }
 }
 
 // The next whole packet, from position `at` of the bytes in `buf`.
 private fn read_from(conn: Conn, buf: Bytes, at: Int, deadline: Int) -> Read! {
   read_packet(conn.link, buf, at, deadline) catch e {
-    // A late answer: stop the statement on the server, then let the
-    // connection go (its answer must never be read as the next one's).
-    match e.fields["timeout"] {
-      some(_) -> {
-        kill_query(conn) catch ignored {}
-        conn.link.shut()
-      }
-      none -> {}
-    }
+    give_up(conn, e)
     return e
+  }
+}
+
+// What's left of `buf` from `at`, and the next bytes from the server.
+private fn more_from(conn: Conn, buf: Bytes, at: Int, deadline: Int) -> Bytes! {
+  more(conn.link, buf, at, deadline) catch e {
+    give_up(conn, e)
+    return e
+  }
+}
+
+// After a late answer: stops the statement on the server, then lets the
+// connection go (its answer must never be read as the next one's).
+private fn give_up(conn: Conn, e: Error) {
+  match e.fields["timeout"] {
+    some(_) -> {
+      kill_query(conn) catch ignored {}
+      conn.link.shut()
+    }
+    none -> {}
   }
 }
 
@@ -570,20 +775,18 @@ private fn prepare_now(conn: Conn, sql: String) -> Statement! {
   let ncols = p.uint16_le(5)
   let nparams = p.uint16_le(7)
 
-  for i in 0..nparams {
+  for _ in 0..nparams {
     let d = read_from(conn, buf, at, deadline)?
     buf = d.buf
     at = d.at
   }
-  var cols: List[Column] = []
-  for i in 0..ncols {
+  for _ in 0..ncols {
     let d = read_from(conn, buf, at, deadline)?
     buf = d.buf
     at = d.at
-    cols.push(column_of(d.payload))
   }
 
-  Statement(conn, id, sql, nparams, cols)
+  Statement(conn, id, sql, nparams)
 }
 
 private fn kill_query(conn: Conn) -> ! {
@@ -661,7 +864,7 @@ private fn borrow_for(conn: Conn, box: Channel[Ask]) -> Conn! {
 // rolling back a transaction left open), closed if it's broken.
 private fn give_back(conn: Conn, box: Channel[Ask]) {
   // Without its tracer: rolling back for the pool isn't your statement.
-  let mine = Conn(conn.link, conn.cfg, conn.id, conn.version, -1, none, none)
+  let mine = Conn(conn.link, conn.cfg, conn.id, conn.version, -1, none, none, conn.kept)
 
   let state = mine.status() catch broken { "broken" }
   var healthy = state == "idle"
@@ -675,10 +878,154 @@ private fn give_back(conn: Conn, box: Channel[Ask]) {
 
 // What a statement gave: its first result's rows, and what it changed.
 type Outcome {
-  rows: List[Row]
+  blocks: List[Block]
   affected: Int
   insert_id: Int
   status: Int
+
+  // The first result's columns.
+  known: Known
+
+  fn count(self) -> Int {
+    var n = 0
+    for b in self.blocks {
+      n += b.size()
+    }
+    n
+  }
+
+  fn rows(self) -> List[Row] {
+    let cols = self.known.cols
+    let names = cols.names()
+    var index: Map[String, Int] = {}
+    for i in 0..names.len() {
+      index[names[i]] = i
+    }
+
+    var out: List[Row] = []
+    for b in self.blocks {
+      for r in 0..b.size() {
+        var values: List[Bytes?] = []
+        for i in 0..names.len() {
+          values.push(b.raw(r, i))
+        }
+        out.push(Row(names, index, cols, values))
+      }
+    }
+    out
+  }
+}
+
+// An outcome with one row: anything else is a failure.
+private fn only(out: Outcome) -> Outcome! {
+  let n = out.count()
+  if n == 0 {
+    return NotFound("mysql: the query gave no row")
+  }
+  if n > 1 {
+    return Conflict("mysql: the query gave {n} rows, and one was expected")
+  }
+  out
+}
+
+// The columns of a result, and the packets that described them: when the
+// same bytes come again, they aren't read again.
+type Known {
+  defs: Bytes
+  cols: Columns
+}
+
+private fn no_known() -> Known {
+  Known(empty(), no_columns())
+}
+
+// A statement of a connection: its number on the server (0 when it was seen
+// once, and isn't kept), and how many values it takes.
+type Plan {
+  sql: String
+  id: Int = 0
+  params: Int = 0
+  known: Known = Known("".to_bytes(), Columns(0, "".to_bytes()))
+}
+
+// A group of them. They're in groups because taking one out and putting it
+// back copies the whole group: a query copies a few, not all of them.
+type Kept {
+  plans: List[Plan] = []
+
+  // Numbers to close, with the next message to the server.
+  closing: List[Int] = []
+
+  fn find(self, sql: String) -> Int {
+    var at = self.plans.len() - 1
+    while at >= 0 and self.plans[at].sql != sql {
+      at -= 1
+    }
+    at
+  }
+
+  // Remembers one more. When there are `most`, the oldest that was seen only
+  // once goes, or the oldest: statements that never repeat don't push out
+  // the ones that do.
+  var fn add(self, sql: String, most: Int) {
+    if self.plans.len() >= most {
+      var out = 0
+      for i in 0..self.plans.len() {
+        if self.plans[i].id == 0 {
+          out = i
+          break
+        }
+      }
+      if self.plans[out].id != 0 {
+        self.closing.push(self.plans[out].id)
+      }
+      self.plans.remove_at(out)
+    }
+    self.plans.push(Plan(sql))
+  }
+}
+
+// Room for `most` statements: up to 32 groups.
+private fn nothing_kept(most: Int) -> List[Channel[Kept]] {
+  var groups: List[Channel[Kept]] = []
+  for _ in 0..(most < 32 ? most : 32) {
+    let box: Channel[Kept] = channel(1)
+    box.send(Kept())
+    groups.push(box)
+  }
+  groups
+}
+
+// The group a statement is in.
+private fn group_for(groups: List[Channel[Kept]], sql: String) -> Channel[Kept] {
+  groups[gzip.crc32c(sql.to_bytes(), 0) % groups.len()]
+}
+
+// Puts what a run found out about a statement in its group. (Not when
+// another process has the group right now: the next run finds out.)
+private fn learned(group: Channel[Kept], plan: Plan) {
+  match group.receive_within(0).value() {
+    none -> {}
+    some(k) -> {
+      var kept = k
+      let at = kept.find(plan.sql)
+      if at >= 0 {
+        kept.plans[at] = plan
+      }
+      group.send(kept)
+    }
+  }
+}
+
+// COM_STMT_CLOSE for each: it has no answer.
+private fn closed(ids: List[Int]) -> Bytes {
+  var out = Writer()
+  for id in ids {
+    out.int32(5)
+    out.byte(25)
+    out.int32(id)
+  }
+  out.done()
 }
 
 // A whole packet, its sequence number, and where the next one starts in
@@ -690,14 +1037,60 @@ type Read {
   at: Int
 }
 
-// A column of a result: its name, MySQL type, flags and character set
-// (63 is binary: BLOB, BINARY, VARBINARY).
-type Column {
-  name: String
-  kind: Int
-  flags: Int
-  charset: Int
-  decimals: Int
+/*
+  The columns of a result, packed in one piece of memory, since a connection
+  keeps many and copies them often. 12 bytes for each: its MySQL type (1), its
+  decimals (1), its flags (2), its character set (2; 63 is binary: BLOB,
+  BINARY, VARBINARY), and its name's length (2) and place (4). Then the names.
+*/
+type Columns {
+  count: Int
+  data: Bytes
+
+  @inline
+  fn kind(self, i: Int) -> Int {
+    self.data.byte(12 * i)
+  }
+
+  fn decimals(self, i: Int) -> Int {
+    self.data.byte(12 * i + 1)
+  }
+
+  @inline
+  fn unsigned(self, i: Int) -> Bool {
+    self.data.byte(12 * i + 2) & 32 != 0
+  }
+
+  fn charset(self, i: Int) -> Int {
+    self.data.uint16_le(12 * i + 4)
+  }
+
+  fn name(self, i: Int) -> String {
+    let at = self.data.int32_le(12 * i + 8)
+    self.data.slice(at, at + self.data.uint16_le(12 * i + 6)).to_string() ?? ""
+  }
+
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for i in 0..self.count {
+      out.push(self.name(i))
+    }
+    out
+  }
+
+  // Where the column `name` is; -1 when there is none. (The last one, when
+  // two have the same name, as in a `Row`.)
+  fn place(self, name: String) -> Int {
+    var at = self.count - 1
+    while at >= 0 and (self.data.uint16_le(12 * at + 6) != name.len() or self.name(at) != name) {
+      at -= 1
+    }
+    at
+  }
+}
+
+private fn no_columns() -> Columns {
+  Columns(0, empty())
 }
 
 // A statement prepared once on the server, to run many times.
@@ -706,14 +1099,18 @@ type Statement {
   id: Int
   sql: String
 
-  // How many values it takes (each `?`), and the columns it gives.
+  // How many values it takes (each `?`).
   params: Int
-  cols: List[Column]
 
   // Runs the statement with these values, and gives its rows.
-  @fills
+  @fills(blocks)
   fn fetch(self, params: List[String?]) -> List[Row]! {
-    run_statement(self, params)?.rows
+    run_statement(self, params)?.rows()
+  }
+
+  // The same, as the server sent them, to fill a type of yours.
+  fn blocks(self, params: List[String?]) -> List[Block]! {
+    run_statement(self, params)?.blocks
   }
 
   // Runs the statement with these values, and gives how many rows it changed.
@@ -723,9 +1120,8 @@ type Statement {
 
   // Frees the statement on the server. (COM_STMT_CLOSE has no answer.)
   fn release(self) -> ! {
-    self.db.link.send(packet(0, octets([25]) + int32le(self.id)))?
+    self.db.link.send(closed([self.id]))?
   }
-
 }
 
 private fn run_statement(st: Statement, params: List[String?]) -> Outcome! {
@@ -734,11 +1130,15 @@ private fn run_statement(st: Statement, params: List[String?]) -> Outcome! {
     trace_failed(st.db, t, e)
     return e
   }
-  trace_done(st.db, t, out.rows.len())
+  trace_done(st.db, t, out.count())
   out
 }
 
 private fn run_now(st: Statement, params: List[String?]) -> Outcome! {
+  run_with(st, params, no_known())
+}
+
+private fn run_with(st: Statement, params: List[String?], known: Known) -> Outcome! {
   if params.len() != st.params {
     return Invalid("mysql: this statement takes {st.params} values, got {params.len()}")
   }
@@ -746,25 +1146,38 @@ private fn run_now(st: Statement, params: List[String?]) -> Outcome! {
   // COM_STMT_EXECUTE: no cursor, once; then which values are NULL, their
   // types (all text: the server converts each to its column's type), and
   // the values.
-  var body = octets([23]) + int32le(st.id) + octets([0]) + int32le(1)
-  if st.params > 0 {
-    var nulls: List[Int] = []
-    for i in 0..(st.params + 7) / 8 {
-      nulls.push(0)
-    }
-    var values = empty()
-    var types = empty()
+  var body = Writer()
+  body.byte(23)
+  body.int32(st.id)
+  body.byte(0)
+  body.int32(1)
+  if params.len() > 0 {
+    var nulls = 0
     for i in 0..params.len() {
-      types = types + octets([253, 0])
       match params[i] {
-        none -> nulls[i / 8] = nulls[i / 8] | (1 << (i % 8))
-        some(v) -> values = values + lenenc_bytes(v.to_bytes())
+        none -> nulls = nulls | (1 << (i % 8))
+        some(_) -> {}
+      }
+      if i % 8 == 7 or i == params.len() - 1 {
+        body.byte(nulls)
+        nulls = 0
       }
     }
-    body = body + octets(nulls) + octets([1]) + types + values
+    body.byte(1)
+    for _ in params {
+      body.byte(253)
+      body.byte(0)
+    }
+    for p in params {
+      match p {
+        none -> {}
+        some(v) -> body.text(v)
+      }
+    }
   }
 
-  command(st.db, body, true)
+  st.db.link.send(packet(0, body.done()))?
+  answer(st.db, true, known)
 }
 
 private fn free(st: Statement) {
@@ -843,6 +1256,10 @@ type Config {
 
   // load_balance_hosts=random: the servers in a random order.
   balance: Bool
+
+  // How many statements a connection remembers, to run the ones that repeat
+  // without sending and planning them again. 0: none.
+  statement_cache: Int = 100
 
   /*
     A connection to the first server in the address that answers and is of
@@ -944,7 +1361,7 @@ type Config {
     body = body + cstr(plugin) + attributes(self)
     link.send(packet(seq, body))?
 
-    let conn = Conn(link, self, greeting.id, greeting.version, -1, none, none)
+    let conn = Conn(link, self, greeting.id, greeting.version, -1, none, none, nothing_kept(self.statement_cache))
     authenticate(conn, plugin, greeting.nonce, encrypted, deadline) catch e {
       link.shut()
       return e
@@ -1058,7 +1475,7 @@ type Config {
       }
       c.found_rows = value == "yes" or value == "true"
 
-    } else if key == "connect_timeout" or key == "timeout" {
+    } else if key == "connect_timeout" or key == "timeout" or key == "statement_cache" {
       let n = value.to_int() ?? -1
       if n < 0 {
         return Invalid("mysql: {key} must be a whole number, not \"{value}\"")
@@ -1066,6 +1483,8 @@ type Config {
       if key == "connect_timeout" {
         // In seconds, as the mysql client reads it.
         c.connect_timeout = n * 1000
+      } else if key == "statement_cache" {
+        c.statement_cache = n
       } else {
         c.timeout = n
       }
@@ -1083,7 +1502,7 @@ type Config {
       c.balance = value == "random"
 
     } else {
-      return Invalid("mysql: unknown setting \"{key}\" in the address (known: ssl_mode, ssl_ca, ssl_cert, ssl_key, server_public_key, allow_public_key_retrieval, connect_timeout, timeout, application_name, connection_attributes, client_found_rows, time_zone, collation, sql_mode, target_session_attrs, load_balance_hosts)")
+      return Invalid("mysql: unknown setting \"{key}\" in the address (known: ssl_mode, ssl_ca, ssl_cert, ssl_key, server_public_key, allow_public_key_retrieval, connect_timeout, timeout, application_name, connection_attributes, client_found_rows, time_zone, collation, sql_mode, target_session_attrs, load_balance_hosts, statement_cache)")
     }
 
     c
@@ -1456,7 +1875,7 @@ fn pool(url: String, size: Int) -> Conn! {
   let box: Channel[Ask] = channel()
   spawn keep(box, cfg, size, first)
 
-  Conn(Pooled(box), cfg, 0, first.version, -1, none, none)
+  Conn(Pooled(box), cfg, 0, first.version, -1, none, none, [])
 }
 
 // What the pool's process is asked.
@@ -1738,7 +2157,7 @@ private fn fnv32(s: String) -> Int {
 type Row {
   names: List[String]
   index: Map[String, Int]
-  cols: List[Column]
+  cols: Columns
 
   // The values as the text protocol writes them (numbers and dates as
   // text, BLOBs as their bytes); none is NULL.
@@ -1787,7 +2206,7 @@ type Row {
       none -> none
       some(v) -> {
         // BIT(1) comes as one byte, 0 or 1.
-        if self.cols[i].kind == 16 and v.len() == 1 {
+        if self.cols.kind(i) == 16 and v.len() == 1 {
           return v.byte(0) != 0
         }
         let s = v.to_string() ?? ""
@@ -1820,96 +2239,6 @@ type Row {
     }
   }
 
-  // ---------------------------------------------- by place, to fill a type
-
-  // Where the column `name` is; -1 when the row has none.
-  fn place(self, name: String) -> Int {
-    self.index[name] ?? -1
-  }
-
-  fn is_null(self, i: Int) -> Bool {
-    match self.values[i] {
-      some(_) -> false
-      none -> true
-    }
-  }
-
-  // Column `i` as each type: none for NULL, and for a value that isn't one.
-  fn string_at(self, i: Int) -> String? {
-    match self.values[i] {
-      none -> none
-      some(v) -> v.to_string()
-    }
-  }
-
-  fn int_at(self, i: Int) -> Int? {
-    match self.string_at(i) {
-      none -> none
-      some(s) -> s.to_int()
-    }
-  }
-
-  fn float_at(self, i: Int) -> Float? {
-    match self.string_at(i) {
-      none -> none
-      some(s) -> s.to_float()
-    }
-  }
-
-  fn decimal_at(self, i: Int) -> Decimal? {
-    match self.string_at(i) {
-      none -> none
-      some(s) -> s.to_decimal()
-    }
-  }
-
-  fn bool_at(self, i: Int) -> Bool? {
-    match self.values[i] {
-      none -> none
-      some(v) -> {
-        // BIT(1) comes as one byte, 0 or 1; a BOOLEAN as "0" or "1".
-        if v.len() != 1 {
-          return none
-        }
-        let b = v.byte(0)
-        if self.cols[i].kind == 16 {
-          return b != 0
-        }
-        b == 48 or b == 49 ? b == 49 : none
-      }
-    }
-  }
-
-  fn bytes_at(self, i: Int) -> Bytes? {
-    self.values[i]
-  }
-
-  fn time_at(self, i: Int) -> time.Time? {
-    match self.string_at(i) {
-      none -> none
-      some(s) -> moment(s)
-    }
-  }
-
-  // JSON text, for a list, a Map or a type of yours: a JSON column as it is.
-  fn json_at(self, i: Int) -> String? {
-    self.string_at(i)
-  }
-
-  // Why column `i` can't fill `field`. It doesn't say what the value is:
-  // messages end up in logs, and it could be a password.
-  fn refused(self, i: Int, field: String, want: String) -> ! {
-    let column = json.encode(self.names[i])
-    if self.is_null(i) {
-      return Failed("mysql: column {column} is empty (NULL) in a row, and {field} must have a value")
-    }
-    return Failed("mysql: column {column} holds {type_name(self.cols[i])} that can't be read as {want}, for {field}")
-  }
-
-  fn missing(self, name: String, field: String) -> ! {
-    return Failed("mysql: the query gives no column \"{name}\", which {field} needs (it gives {self.names.join(", ")})")
-  }
-
   // The names of the row's columns, in order.
   fn columns_of(self) -> List[String] {
     self.names
@@ -1921,6 +2250,203 @@ type Row {
       none -> panic("mysql: no column \"{name}\" in this row (its columns: {self.names.join(", ")})")
     }
   }
+}
+
+/*
+  Many rows in the form the server sent them, for the code that fills a type
+  of yours (`let users: List[User] = db.query(...)`): nothing is made for a
+  row, or for a value that isn't read. A value is read by its spot (where it
+  is) and its column.
+*/
+type Block {
+  cols: Columns
+
+  // What came from the server, and where each value starts in it, one row
+  // after the other: -1 for NULL.
+  data: Bytes
+  at: List[Int]
+
+  // How many rows.
+  fn size(self) -> Int {
+    self.cols.count == 0 ? 0 : self.at.len() / self.cols.count
+  }
+
+  // Where the column `name` is; -1 when there is none.
+  fn place(self, name: String) -> Int {
+    self.cols.place(name)
+  }
+
+  // Where a value is; -1 when it's empty (NULL).
+  @inline
+  fn spot(self, row: Int, column: Int) -> Int {
+    self.at[row * self.cols.count + column]
+  }
+
+  // How every value of a column can be read: 1 with int_now, 3 with
+  // float_now; 0 for no such way (a BIGINT UNSIGNED can be too large).
+  fn direct(self, column: Int) -> Int {
+    let t = self.cols.kind(column)
+    if t == 4 or t == 5 {
+      return 3
+    }
+    whole(t) and (t != 8 or not self.cols.unsigned(column)) ? 1 : 0
+  }
+
+  fn int_now(self, spot: Int, column: Int) -> Int {
+    let t = self.cols.kind(column)
+    if t == 8 {
+      return self.data.int64_le(spot)
+    }
+
+    let unsigned = self.cols.unsigned(column)
+    if t == 1 {
+      let v = self.data.byte(spot)
+      return unsigned or v < 128 ? v : v - 256
+    }
+    if t == 2 or t == 13 {
+      return unsigned ? self.data.uint16_le(spot) : self.data.int16_le(spot)
+    }
+    unsigned ? self.data.uint32_le(spot) : self.data.int32_le(spot)
+  }
+
+  fn bool_now(self, spot: Int, column: Int) -> Bool {
+    self.int_now(spot, column) == 1
+  }
+
+  fn float_now(self, spot: Int, column: Int) -> Float {
+    if self.cols.kind(column) == 5 {
+      return math.float_from_bits(self.data.int64_le(spot))
+    }
+    math.float32_from_bits(self.data.uint32_le(spot))
+  }
+
+  // A value as the text protocol writes it (a BLOB as its bytes); none for
+  // NULL.
+  fn raw(self, row: Int, column: Int) -> Bytes? {
+    let p = self.spot(row, column)
+    p < 0 ? none : self.text(p, column)
+  }
+
+  private fn text(self, spot: Int, column: Int) -> Bytes {
+    let p = self.data
+    let t = self.cols.kind(column)
+
+    if t == 8 and self.cols.unsigned(column) and p.int64_le(spot) < 0 {
+      return unsigned64(p.uint32_le(spot + 4), p.uint32_le(spot)).to_bytes()
+    }
+    if whole(t) {
+      return "{self.int_now(spot, column)}".to_bytes()
+    }
+    if t == 4 or t == 5 {
+      return "{self.float_now(spot, column)}".to_bytes()
+    }
+    if t == 7 or t == 10 or t == 12 {
+      return date_text(p, spot + 1, p.byte(spot), t == 10, self.cols.decimals(column)).to_bytes()
+    }
+    if t == 11 {
+      return clock_text(p, spot + 1, p.byte(spot), self.cols.decimals(column)).to_bytes()
+    }
+
+    // DECIMAL, strings, BLOBs, JSON, BIT, ENUM, SET: length-prefixed.
+    let len = lenenc(p, spot)
+    p.slice(len.next, len.next + len.value)
+  }
+
+  // The value of a spot as each type: none when it isn't one.
+  fn string_at(self, spot: Int, column: Int) -> String? {
+    self.text(spot, column).to_string()
+  }
+
+  fn int_at(self, spot: Int, column: Int) -> Int? {
+    (self.string_at(spot, column) ?? "").to_int()
+  }
+
+  fn float_at(self, spot: Int, column: Int) -> Float? {
+    (self.string_at(spot, column) ?? "").to_float()
+  }
+
+  fn decimal_at(self, spot: Int, column: Int) -> Decimal? {
+    (self.string_at(spot, column) ?? "").to_decimal()
+  }
+
+  fn bool_at(self, spot: Int, column: Int) -> Bool? {
+    // BIT(1) comes as one byte, 0 or 1; a BOOLEAN as a TINYINT, 0 or 1.
+    let t = self.cols.kind(column)
+    if t == 1 {
+      let b = self.data.byte(spot)
+      return b < 2 ? b == 1 : none
+    }
+
+    let v = self.text(spot, column)
+    if v.len() != 1 {
+      return none
+    }
+    let b = v.byte(0)
+    if t == 16 {
+      return b != 0
+    }
+    b == 48 or b == 49 ? b == 49 : none
+  }
+
+  fn bytes_at(self, spot: Int, column: Int) -> Bytes? {
+    self.text(spot, column)
+  }
+
+  fn time_at(self, spot: Int, column: Int) -> time.Time? {
+    let t = self.cols.kind(column)
+    if t == 7 or t == 10 or t == 12 {
+      return moment_at(self.data, spot + 1, self.data.byte(spot))
+    }
+    moment(self.string_at(spot, column) ?? "")
+  }
+
+  // JSON text, for a list, a Map or a type of yours: a JSON column as it is.
+  fn json_at(self, spot: Int, column: Int) -> String? {
+    self.string_at(spot, column)
+  }
+
+  // Why a value can't fill `field`. It doesn't say what the value is:
+  // messages end up in logs, and it could be a password.
+  fn refused(self, spot: Int, column: Int, field: String, want: String) -> ! {
+    let name = json.encode(self.cols.name(column))
+    if spot < 0 {
+      return Failed("mysql: column {name} is empty (NULL) in a row, and {field} must have a value")
+    }
+    return Failed("mysql: column {name} holds {type_name(self.cols, column)} that can't be read as {want}, for {field}")
+  }
+
+  fn missing(self, name: String, field: String) -> ! {
+    return Failed("mysql: the query gives no column \"{name}\", which {field} needs (it gives {self.cols.names().join(", ")})")
+  }
+
+  // The names of the columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.cols.names()
+  }
+}
+
+// TINYINT, SMALLINT, YEAR, INT, MEDIUMINT, BIGINT.
+private fn whole(kind: Int) -> Bool {
+  kind == 3 or kind == 8 or kind == 1 or kind == 2 or kind == 9 or kind == 13
+}
+
+// The moment a binary DATE, DATETIME or TIMESTAMP says (see `date_text`), as
+// UTC; none for a zero date, and for one BinX can't hold.
+private fn moment_at(p: Bytes, at: Int, n: Int) -> time.Time? {
+  if n < 4 {
+    return none
+  }
+  let year = p.uint16_le(at)
+  let month = p.byte(at + 2)
+  let day = p.byte(at + 3)
+  if year < 1678 or year > 2261 or month == 0 or day == 0 {
+    return moment(date_text(p, at, n, false, 6))
+  }
+  if n < 7 {
+    return time.date_time(year, month, day, 0, 0, 0)
+  }
+  let whole = time.date_time(year, month, day, p.byte(at + 4), p.byte(at + 5), p.byte(at + 6))
+  n == 11 ? whole.add(time.microseconds(p.uint32_le(at + 7))) : whole
 }
 
 // The moment a DATETIME, TIMESTAMP or DATE says, as UTC; none when it isn't
@@ -1941,8 +2467,8 @@ fn time_text(t: time.Time) -> String {
 }
 
 // What a column's type is called in a message.
-private fn type_name(c: Column) -> String {
-  match c.kind {
+private fn type_name(cols: Columns, i: Int) -> String {
+  match cols.kind(i) {
     1 -> "a TINYINT"
     2 -> "a SMALLINT"
     3 -> "an INT"
@@ -1957,7 +2483,7 @@ private fn type_name(c: Column) -> String {
     16 -> "a BIT"
     245 -> "JSON"
     246 -> "a DECIMAL"
-    _ -> c.charset == 63 ? "bytes" : "text"
+    _ -> cols.charset(i) == 63 ? "bytes" : "text"
   }
 }
 
@@ -1983,97 +2509,36 @@ private fn wrong_time(name: String, value: String) -> time.Time {
   panic("mysql: column \"{name}\" holds {value}, which isn't a time BinX can read (YYYY-MM-DD HH:MM:SS, from 1677 to 2262)")
 }
 
-// A column definition: catalog, schema, table, original table, name,
-// original name (all length-prefixed), then 12 fixed bytes.
-private fn column_of(p: Bytes) -> Column {
-  var at = 0
-  var name = ""
-  for i in 0..6 {
-    let s = lenenc_text(p, at)
-    if i == 4 {
-      name = s.text
+// Column definitions: catalog, schema, table, original table, name, original
+// name (all length-prefixed), then 12 fixed bytes.
+private fn columns_of(defs: List[Bytes]) -> Columns {
+  var head = Writer()
+  var names = Writer()
+
+  for p in defs {
+    var at = 0
+    for _ in 0..4 {
+      let n = lenenc(p, at)
+      at = n.next + n.value
     }
-    at = s.next
+    let name = lenenc(p, at)
+    let original = lenenc(p, name.next + name.value)
+    // The 12 bytes' own length, then the character set (2), the length (4),
+    // the type (1), flags (2), decimals (1).
+    at = original.next + original.value + 1
+
+    head.byte(p.byte(at + 6))
+    head.byte(p.byte(at + 9))
+    head.bytes(p.slice(at + 7, at + 9))
+    head.bytes(p.slice(at, at + 2))
+    head.byte(name.value & 255)
+    head.byte(name.value >> 8)
+    head.int32(12 * defs.len() + names.data.len())
+    names.bytes(p.slice(name.next, name.next + name.value))
   }
-  // The 12 bytes' own length, then the character set (2), the length (4),
-  // the type (1), flags (2), decimals (1).
-  at += 1
-  Column(name, p.byte(at + 6), p.uint16_le(at + 7), p.uint16_le(at), p.byte(at + 9))
-}
 
-// A row of the text protocol: each value length-prefixed, 0xFB for NULL.
-private fn text_row(p: Bytes, n: Int) -> List[Bytes?] {
-  var out: List[Bytes?] = []
-  var at = 0
-  for i in 0..n {
-    if p.byte(at) == 251 {
-      out.push(none)
-      at += 1
-    } else {
-      let len = lenenc(p, at)
-      out.push(p.slice(len.next, len.next + len.value))
-      at = len.next + len.value
-    }
-  }
-  out
-}
-
-/*
-  A row of the binary protocol (a prepared statement's): a zero, a bitmap
-  of NULLs (offset by 2 bits), then each value in its type's form, written
-  here as the text protocol would.
-*/
-private fn binary_row(p: Bytes, cols: List[Column]) -> List[Bytes?] {
-  var out: List[Bytes?] = []
-  var at = 1 + (cols.len() + 9) / 8
-
-  for i in 0..cols.len() {
-    let bit = i + 2
-    if p.byte(1 + bit / 8) & (1 << (bit % 8)) != 0 {
-      out.push(none)
-      continue
-    }
-
-    let c = cols[i]
-    let unsigned = c.flags & 32 != 0
-    let t = c.kind
-
-    if t == 1 {
-      let v = p.byte(at)
-      out.push("{if unsigned or v < 128 { v } else { v - 256 }}".to_bytes())
-      at += 1
-    } else if t == 2 or t == 13 {
-      out.push("{if unsigned { p.uint16_le(at) } else { p.int16_le(at) }}".to_bytes())
-      at += 2
-    } else if t == 3 or t == 9 {
-      out.push("{if unsigned { p.uint32_le(at) } else { p.int32_le(at) }}".to_bytes())
-      at += 4
-    } else if t == 8 {
-      let v = p.int64_le(at)
-      out.push((if unsigned and v < 0 { unsigned64(p.uint32_le(at + 4), p.uint32_le(at)) } else { "{v}" }).to_bytes())
-      at += 8
-    } else if t == 4 {
-      out.push("{math.float32_from_bits(p.uint32_le(at))}".to_bytes())
-      at += 4
-    } else if t == 5 {
-      out.push("{math.float_from_bits(p.int64_le(at))}".to_bytes())
-      at += 8
-    } else if t == 7 or t == 10 or t == 12 {
-      let n = p.byte(at)
-      out.push(date_text(p, at + 1, n, t == 10, c.decimals).to_bytes())
-      at += 1 + n
-    } else if t == 11 {
-      let n = p.byte(at)
-      out.push(clock_text(p, at + 1, n, c.decimals).to_bytes())
-      at += 1 + n
-    } else {
-      // DECIMAL, strings, BLOBs, JSON, BIT, ENUM, SET: length-prefixed.
-      let len = lenenc(p, at)
-      out.push(p.slice(len.next, len.next + len.value))
-      at = len.next + len.value
-    }
-  }
-  out
+  head.bytes(names.done())
+  Columns(defs.len(), head.done())
 }
 
 // An unsigned 64-bit number past Int's range, from its two halves, as
@@ -2263,7 +2728,8 @@ private fn read_packet(link: Link, start: Bytes, from: Int, deadline: Int) -> Re
       buf = more(link, buf, at, deadline)?
       at = 0
     }
-    payload = payload + buf.slice(at + 4, at + 4 + n)
+    let part = buf.slice(at + 4, at + 4 + n)
+    payload = payload.len() == 0 ? part : payload + part
     at += 4 + n
     if n < 16777215 {
       break
@@ -2305,16 +2771,6 @@ private fn lenenc(p: Bytes, at: Int) -> Lenenc {
   Lenenc(p.int64_le(at + 1), at + 9)
 }
 
-type Text {
-  text: String
-  next: Int
-}
-
-private fn lenenc_text(p: Bytes, at: Int) -> Text {
-  let n = lenenc(p, at)
-  Text(p.slice(n.next, n.next + n.value).to_string() ?? "", n.next + n.value)
-}
-
 private fn lenenc_int(n: Int) -> Bytes {
   if n < 251 {
     return octets([n])
@@ -2330,6 +2786,40 @@ private fn lenenc_int(n: Int) -> Bytes {
 
 private fn lenenc_bytes(b: Bytes) -> Bytes {
   lenenc_int(b.len()) + b
+}
+
+// A message written in one piece of memory.
+type Writer {
+  data: List[Byte] = []
+
+  var fn byte(self, b: Int) {
+    self.data.push(b)
+  }
+
+  var fn int32(self, n: Int) {
+    self.data.push(n & 255)
+    self.data.push((n >> 8) & 255)
+    self.data.push((n >> 16) & 255)
+    self.data.push((n >> 24) & 255)
+  }
+
+  // Text with its length before it (see `lenenc`).
+  var fn text(self, s: String) {
+    if s.len() < 251 {
+      self.data.push(s.len())
+    } else {
+      self.data.append(lenenc_int(s.len()))
+    }
+    self.data.append(s.to_bytes())
+  }
+
+  var fn bytes(self, b: Bytes) {
+    self.data.append(b)
+  }
+
+  fn done(self) -> Bytes {
+    self.data.to_bytes()
+  }
 }
 
 private fn int32le(n: Int) -> Bytes {

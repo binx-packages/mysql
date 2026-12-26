@@ -136,8 +136,8 @@ fn test_a_value_is_never_sql() -> ! {
   db.close()
 }
 
-private fn why(row: mysql.Row, want: String) -> String {
-  row.refused(0, "x", want) catch e {
+private fn why(b: mysql.Block, want: String) -> String {
+  b.refused(b.spot(0, 0), 0, "x", want) catch e {
     return e.message
   }
   ""
@@ -162,12 +162,12 @@ fn test_what_cant_be_read_says_the_column() -> ! {
   let _ = db.run("insert into typed_kinds values (1, 1, 1, 1, 1, now(), 1, 1, now(), now(), now(), b'1', 1, 'a', 'b', '[]')")
   var said: List[String] = []
   for row in [
-    db.one("select a from typed_kinds"), db.one("select b from typed_kinds"), db.one("select c from typed_kinds"),
-    db.one("select d from typed_kinds"), db.one("select e from typed_kinds"), db.one("select f from typed_kinds"),
-    db.one("select g from typed_kinds"), db.one("select h from typed_kinds"), db.one("select i from typed_kinds"),
-    db.one("select j from typed_kinds"), db.one("select k from typed_kinds"), db.one("select l from typed_kinds"),
-    db.one("select m from typed_kinds"), db.one("select n from typed_kinds"), db.one("select o from typed_kinds"),
-    db.one("select p from typed_kinds"),
+    db.one_block("select a from typed_kinds", [])[0], db.one_block("select b from typed_kinds", [])[0], db.one_block("select c from typed_kinds", [])[0],
+    db.one_block("select d from typed_kinds", [])[0], db.one_block("select e from typed_kinds", [])[0], db.one_block("select f from typed_kinds", [])[0],
+    db.one_block("select g from typed_kinds", [])[0], db.one_block("select h from typed_kinds", [])[0], db.one_block("select i from typed_kinds", [])[0],
+    db.one_block("select j from typed_kinds", [])[0], db.one_block("select k from typed_kinds", [])[0], db.one_block("select l from typed_kinds", [])[0],
+    db.one_block("select m from typed_kinds", [])[0], db.one_block("select n from typed_kinds", [])[0], db.one_block("select o from typed_kinds", [])[0],
+    db.one_block("select p from typed_kinds", [])[0],
   ] {
     said.push(why(row, "a String").replace(" that can't be read as a String, for x", "").split(" holds ")[1])
   }

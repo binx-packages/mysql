@@ -655,6 +655,53 @@ fn test_an_error_in_the_middle_of_rows() -> ! {
   l.close_listener()
 }
 
+// Rows whose lengths don't add up, and a server that leaves in the middle:
+// the connection can't be used again.
+fn test_rows_that_break_off() -> ! {
+  let col = column("word", 253, 0, 45)
+  let prepared = [b([0]) + le32(1) + le16(1) + le16(0) + b([0]) + le16(0), col]
+  var filler: List[Byte] = [0, 0, 1]
+  while filler.len() < 16777215 {
+    filler.push(97)
+  }
+
+  let l = listen(23341)
+  for rows in [[b([1]), col, b([0, 0, 9, 97]), end_of_rows()], [b([1]), col, filler.to_bytes(), b([97]), end_of_rows()]] {
+    spawn scripted(l, [[ok_packet()], prepared, rows])
+    let db = mysql.connect(url(23341))?
+    match db.query("select word", []) {
+      ok(_) -> panic("rows")
+      err(e) -> assert_eq("{e.message} {e.fields["broken"] ?? ""}", "mysql: the server sent a malformed row yes")
+    }
+    db.close()
+  }
+
+  spawn leaves(l, [[ok_packet()], prepared, [b([1]), col, b([0, 0, 1, 97])]])
+  let db = mysql.connect(url(23341))?
+  match db.query("select word", []) {
+    ok(_) -> panic("rows")
+    err(e) -> assert_eq(e.message, "mysql: the server closed the connection")
+  }
+  l.close_listener()
+}
+
+// As `scripted`, but it hangs up right after its last answer.
+fn leaves(l: net.Listener, answers: List[List[Bytes]]) {
+  let c = l.accept() ?? panic("no client")
+  send(c, 0, greeting("mysql_native_password"))
+  var wire = read_login(Wire(c, z().slice(0, 0))).wire
+  send(c, 2, ok_packet())
+  for answer in answers {
+    wire = wire.next().wire
+    var seq = 1
+    for p in answer {
+      send(c, seq, p)
+      seq += 1
+    }
+  }
+  c.close()
+}
+
 // A server that can't say whether it's read-only isn't of any kind.
 fn test_a_server_that_cant_say_what_it_is() -> ! {
   let l = listen(23317)

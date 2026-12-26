@@ -1,0 +1,335 @@
+/*
+  Statements that repeat: what a connection remembers, and when it forgets
+  (./test.sh runs them against the real server).
+*/
+
+import mysql
+import time
+
+let AT = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+
+type Numbers {
+  tiny: Int
+  small: Int
+  middle: Int
+  whole: Int
+  large: Int
+  half: Float
+  single: Float
+  yes: Bool
+}
+
+type Unsigned {
+  tiny: Int
+  small: Int
+  middle: Int
+  whole: Int
+  large: Int
+}
+
+type Moments {
+  day: time.Time
+  at: time.Time
+  exact: time.Time
+}
+
+// The number the server keeps a statement under for this connection: 0 when
+// it was seen once, -1 when it's unknown.
+private fn number(db: mysql.Conn, sql: String) -> Int {
+  let group = mysql.group_for(db.kept, sql)
+  let kept = group.receive() ?? mysql.Kept()
+  group.send(kept)
+  let at = kept.find(sql)
+  at < 0 ? -1 : kept.plans[at].id
+}
+
+private fn code(r: List[mysql.Row]!) -> String {
+  match r {
+    ok(rows) -> "{rows.len()} rows"
+    err(e) -> e.fields["code"] ?? e.message
+  }
+}
+
+private fn n(row: mysql.Row) -> Int {
+  row.int("n") ?? -9
+}
+
+// ================================================================ kept
+
+fn test_a_statement_is_kept_from_its_second_run() -> ! {
+  let db = mysql.connect(AT)
+  let q = "select ? + 1 as n"
+  assert_eq(number(db, q), -1)
+  assert_eq(n(db.one(q, ["1"])), 2)
+  assert_eq(number(db, q), 0)
+  assert_eq(n(db.one(q, ["2"])), 3)
+  let kept = number(db, q)
+  assert(kept > 0)
+  for i in 0..3 {
+    assert_eq(n(db.one(q, ["{i}"])), i + 1)
+  }
+  assert_eq(n(db.query(q, [none])[0]), -9)
+  assert_eq(number(db, q), kept)
+
+  // One that gives no rows counts what it changed, kept or not.
+  let _ = db.run("create temporary table marks (id int auto_increment primary key, n int)")
+  for i in 0..4 {
+    assert_eq(db.insert("insert into marks (n) values (?)", ["{i}"]), i + 1)
+  }
+  assert_eq(db.exec("delete from marks where n < ?", ["2"]), 2)
+  db.close()
+}
+
+fn test_the_kept_ones_can_be_turned_off() -> ! {
+  let db = mysql.connect(AT + "&statement_cache=0")
+  assert_eq(db.kept.len(), 0)
+  for i in 0..3 {
+    assert_eq(n(db.one("select ? + 0 as n", ["{i}"])), i)
+  }
+  db.close()
+}
+
+fn test_the_oldest_makes_room() -> ! {
+  let db = mysql.connect(AT + "&statement_cache=1")
+  let first = "select 1 as n"
+  let second = "select 2 as n"
+  for q in [first, second, first] {
+    for _ in 0..3 {
+      assert_eq(n(db.one(q, [])), q == first ? 1 : 2)
+    }
+  }
+  assert_eq(number(db, second), -1)
+  assert(number(db, first) > 0)
+
+  // Ones that ran only once go first, whatever their age.
+  var group = mysql.Kept()
+  group.add("a", 2)
+  group.plans[0].id = 7
+  group.add("b", 2)
+  group.add("c", 2)
+  assert_eq(group.find("a"), 0)
+  assert_eq(group.find("b"), -1)
+  assert_eq(group.closing, [])
+  group.plans[1].id = 8
+  group.add("d", 2)
+  assert_eq(group.closing, [7])
+  assert_eq(group.plans[0].id, 8)
+  db.close()
+}
+
+// ================================================================ forgotten
+
+fn test_a_table_that_changed() -> ! {
+  let db = mysql.connect(AT)
+  let _ = db.run("create temporary table things (id int)")
+  let _ = db.run("insert into things values (1)")
+  let q = "select t.* from things t"
+  for _ in 0..3 {
+    assert_eq(db.one(q, []).columns_of(), ["id"])
+  }
+
+  let _ = db.run("alter table things add column city varchar(20) default 'Laval'")
+  for _ in 0..3 {
+    let row = db.one(q, [])
+    assert_eq(row.columns_of(), ["id", "city"])
+    assert_eq(row.string("city") ?? "", "Laval")
+  }
+  db.close()
+}
+
+fn test_a_server_that_forgot() -> ! {
+  let db = mysql.connect(AT)
+  let q = "select ? + 0 as n"
+  for i in 0..3 {
+    let _ = db.query(q, ["{i}"])
+  }
+  mysql.learned(mysql.group_for(db.kept, q), mysql.Plan(q, 999999, 1))
+  assert_eq(n(db.one(q, ["7"])), 7)
+  assert_eq(number(db, q), 0)
+  assert_eq(n(db.one(q, ["8"])), 8)
+  assert(number(db, q) > 0)
+  db.close()
+}
+
+fn test_failures_on_the_way() -> ! {
+  let db = mysql.connect(AT)
+  let q = "select n from (select 1 as n union select 2) t where n > (select n from (select 1 as n union select 2) u where n >= ?)"
+  for _ in 0..4 {
+    assert_eq(code(db.query(q, ["1"])), "1242")
+    assert_eq(code(db.query(q, ["2"])), "0 rows")
+  }
+  assert_eq(code(db.query(q, [])), "mysql: this statement takes 1 values, got 0")
+
+  // SQL the server can't read is never kept.
+  let wrong = "select t.* from (select 1 as n) t where t.nope = 1"
+  for _ in 0..3 {
+    assert_eq(code(db.query(wrong, [])), "1054")
+  }
+  assert_eq(number(db, wrong), 0)
+  db.close()
+}
+
+fn test_two_processes_at_the_same_moment() -> ! {
+  let db = mysql.connect(AT)
+  let q = "select ? + 0 as n"
+  for i in 0..3 {
+    let _ = db.query(q, ["{i}"])
+  }
+
+  // Someone else has the group: the query runs without it, and leaves
+  // nothing behind in it.
+  let group = mysql.group_for(db.kept, q)
+  let held = group.receive() ?? mysql.Kept()
+  assert_eq(n(db.one(q, ["9"])), 9)
+  mysql.learned(group, mysql.Plan(q))
+  match group.receive_within(0).value() {
+    none -> {}
+    some(_) -> panic("the group should be taken")
+  }
+  group.send(held)
+  assert_eq(n(db.one(q, ["5"])), 5)
+
+  // Forgotten meanwhile: nothing to learn.
+  mysql.learned(group, mysql.Plan("select 1 as other", 3))
+  assert_eq((group.receive() ?? mysql.Kept()).find("select 1 as other"), -1)
+  db.close()
+}
+
+// ================================================================ values
+
+fn test_numbers_and_moments_read_in_place() -> ! {
+  let db = mysql.connect(AT)
+  let _ = db.run("""
+    create temporary table kinds (tiny tinyint, small smallint, middle mediumint, whole int, large bigint,
+      half double, single float, yes boolean, day date, at datetime, exact datetime(6), zero datetime null, early datetime null)
+    """)
+  let _ = db.run("""
+    insert into kinds values (-5, -300, -70000, -3000000, -9007199254740993, 0.5, 0.25, true,
+      '2026-12-26', '2026-12-26 10:30:05', '2026-12-26 10:30:05.250001', '1000-01-01 00:00:00', '1677-12-31 10:00:00')
+    """)
+  for _ in 0..3 {
+    let k: Numbers = db.one("select tiny, small, middle, whole, large, half, single, yes from kinds")
+    assert_eq(k, Numbers(-5, -300, -70000, -3000000, -9007199254740993, 0.5, 0.25, true))
+    let m: Moments = db.one("select day, at, exact from kinds")
+    assert_eq(m.day, time.date_time(2026, 12, 26, 0, 0, 0))
+    assert_eq(m.at, time.date_time(2026, 12, 26, 10, 30, 5))
+    assert_eq(m.exact.unix_ms(), time.date_time(2026, 12, 26, 10, 30, 5).unix_ms() + 250)
+  }
+  let positive: Int = db.one("select tiny + 10 as n from kinds")
+  assert_eq(positive, 5)
+
+  let early: time.Time = db.one("select early from kinds")
+  assert_eq(early, time.date_time(1677, 12, 31, 10, 0, 0))
+  let too_early: time.Time = db.one("select zero from kinds") catch e {
+    time.from_unix(0)
+  }
+  assert_eq(too_early.unix(), 0)
+  let not_a_date: time.Time = db.one("select whole from kinds") catch e {
+    time.from_unix(0)
+  }
+  assert_eq(not_a_date.unix(), 0)
+
+  let _ = db.run("create temporary table unsigned_kinds (tiny tinyint unsigned, small smallint unsigned, middle mediumint unsigned, whole int unsigned, large bigint unsigned)")
+  let _ = db.run("insert into unsigned_kinds values (200, 60000, 16000000, 4000000000, 9000000000000000000)")
+  let u: Unsigned = db.one("select * from unsigned_kinds")
+  assert_eq(u, Unsigned(200, 60000, 16000000, 4000000000, 9000000000000000000))
+  let _ = db.run("update unsigned_kinds set large = 18446744073709551615")
+  let largest: Int = db.one("select large from unsigned_kinds") catch e {
+    assert_eq(e.message, "mysql: column \"large\" holds a BIGINT that can't be read as an Int, for the value")
+    -1
+  }
+  assert_eq(largest, -1)
+  let as_text: String = db.one("select large from unsigned_kinds")
+  assert_eq(as_text, "18446744073709551615")
+
+  // Two is no flag.
+  let two: Bool = db.one("select cast(2 as signed) as n") catch e {
+    false
+  }
+  assert(not two)
+  let tiny: Bool = db.one("select tiny from kinds") catch e {
+    false
+  }
+  assert(not tiny)
+  let words: Bool = db.one("select 'yes' as n") catch e {
+    false
+  }
+  assert(not words)
+  let one: Bool = db.one("select '1' as n")
+  assert(one)
+
+  let quarter: Float = db.one("select 1.25 as n")
+  assert_eq(quarter, 1.25)
+  let words_sent = "très long, ".repeat(100)
+  let back: String = db.one("select {words_sent} as n")
+  assert_eq(back, words_sent)
+  db.close()
+}
+
+fn test_the_parts_of_a_block() {
+  // A TINYINT 1 read as a Bool, and a DATETIME of no bytes: a zero date.
+  let tiny = mysql.Columns(1, Bytes.from_list([1, 0, 0, 0, 63, 0, 1, 0, 12, 0, 0, 0, 110]) ?? "".to_bytes())
+  let block = mysql.Block(tiny, Bytes.from_list([1, 2]) ?? "".to_bytes(), [0, 1])
+  assert_eq(block.size(), 2)
+  assert(block.bool_now(0, 0))
+  assert(not block.bool_now(1, 0))
+  assert_eq(mysql.Block(mysql.no_columns(), "".to_bytes(), []).size(), 0)
+  match mysql.moment_at("".to_bytes(), 0, 0) {
+    none -> {}
+    some(_) -> panic("a zero date isn't a moment")
+  }
+}
+
+// ================================================================ packets
+
+// More rows than one read brings: some of them arrive cut in two.
+fn test_many_rows() -> ! {
+  let db = mysql.connect(AT)
+  let _ = db.run("set session cte_max_recursion_depth = 20000") catch mariadb { 0 }
+  for _ in 0..3 {
+    let all: List[Int] = db.query("with recursive t as (select 1 as n union all select n + 1 from t where n < 20000) select n from t")
+    assert_eq(all.len(), 20000)
+    assert_eq(all[19999], 20000)
+    let words: List[String] = db.query("with recursive t as (select 1 as n union all select n + 1 from t where n < 5000) select concat(repeat('é', n % 40), n) from t")
+    assert_eq(words[4998], "é".repeat(39) + "4999")
+  }
+  db.close()
+}
+
+fn test_a_row_in_several_packets() -> ! {
+  let db = mysql.connect(AT)
+  let long = 16777300
+  let rows = db.query("select n, repeat('a', case n when 2 then {long} else 3 end) as word from (select 1 as n union select 2 union select 3) t order by n", [])
+  assert_eq(rows.len(), 3)
+  assert_eq((rows[1].string("word") ?? "").len(), long)
+  assert_eq(rows[2].string("word") ?? "", "aaa")
+  db.close()
+}
+
+fn test_rows_whose_lengths_dont_add_up() {
+  let text = mysql.Columns(1, Bytes.from_list([253, 0, 0, 0, 33, 0, 1, 0, 12, 0, 0, 0, 110]) ?? "".to_bytes())
+  assert_eq(text.names(), ["n"])
+  assert_eq(text.place("n"), 0)
+  assert_eq(text.place("m"), -1)
+  assert_eq(text.place("city"), -1)
+
+  for body in [[0, 0], [0, 0, 5, 97], [0, 0, 252, 97], [0, 0, 1, 97, 98]] {
+    let p = Bytes.from_list(body) ?? "".to_bytes()
+    var rows = mysql.Rows()
+    rows.values(p, 0, p.len(), text)
+    assert_eq(rows.stop, mysql.BROKEN)
+  }
+
+  // Two columns, and the first one already goes past the end.
+  let pair = mysql.Columns(2, text.data.slice(0, 12) + text.data.slice(0, 12))
+  let p = Bytes.from_list([0, 0, 9, 97]) ?? "".to_bytes()
+  var rows = mysql.Rows()
+  rows.values(p, 0, p.len(), pair)
+  assert_eq(rows.stop, mysql.BROKEN)
+
+  // In the middle of an answer.
+  let packet = Bytes.from_list([4, 0, 0, 3, 0, 0, 5, 97]) ?? "".to_bytes()
+  var read = mysql.Rows()
+  read.read(packet, 0, text)
+  assert_eq(read.stop, mysql.BROKEN)
+}
