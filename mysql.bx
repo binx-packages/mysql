@@ -49,6 +49,13 @@ import tls
 
 // ================================================================ types
 
+// How many ms are left until `deadline`: at least one, so a deadline just
+// passed still gets its error.
+private fn left_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
+}
+
 // How a connection reaches the server: plain TCP, TLS, or through a pool
 // (a process that lends real connections: see `pool`).
 enum Link {
@@ -56,17 +63,27 @@ enum Link {
   Secure(c: tls.Conn)
   Pooled(box: Channel[Ask])
 
-  // Sends `data`, or fails: the connection is broken.
-  fn send(self, data: Bytes) -> ! {
-    var sent = false
-    match self {
-      Plain(c) -> sent = c.write_bytes(data)
-      Secure(c) -> sent = c.write_bytes(data)
-      Pooled(_) -> {}
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is broken, or the server stopped reading.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch late {
+      // Half a packet may have gone: nothing can follow it.
+      self.shut()
+      return Unavailable("mysql: the server didn't take the statement in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
     }
     if not sent {
       return Unavailable("mysql: the connection is closed", {"broken": "yes"})
     }
+  }
+
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Secure(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Pooled(_) -> {}
+    }
+    sent
   }
 
   // This process has the connection from now on. false if it's closed.
@@ -93,8 +110,7 @@ enum Link {
     var got: Bytes? = none
 
     if deadline > 0 {
-      // At least 1 ms: a deadline just passed still gets its error.
-      let left = if deadline - time.now_ms() > 1 { deadline - time.now_ms() } else { 1 }
+      let left = left_until(deadline)
       match self {
         Plain(c) -> got = c.read_bytes_within(left) catch late { return timed_out() }
         Secure(c) -> got = c.read_bytes_within(left) catch late { return timed_out() }
@@ -174,7 +190,7 @@ type Conn {
       Pooled(box) -> box.send(Shut)
       _ -> {
         // COM_QUIT, so the server doesn't count an aborted connection.
-        self.link.send(packet(0, octets([1]))) catch gone {}
+        self.link.send(packet(0, octets([1])), after(self.cfg.timeout)) catch gone {}
         self.link.shut()
       }
     }
@@ -479,7 +495,7 @@ private fn execute_now(conn: Conn, sql: String, params: List[String?]) -> Outcom
   group.send(kept)
 
   if old.len() > 0 {
-    conn.link.send(closed(old))?
+    conn.link.send(closed(old), after(conn.cfg.timeout))?
   }
 
   if plan.id == 0 {
@@ -522,7 +538,7 @@ private fn execute_once(conn: Conn, sql: String, params: List[String?]) -> Outco
 
 // Sends one command and reads its whole answer, for what it changed.
 private fn command(conn: Conn, body: Bytes) -> Outcome! {
-  conn.link.send(packet(0, body))?
+  conn.link.send(packet(0, body), after(conn.cfg.timeout))?
   answer(conn, false, no_known())
 }
 
@@ -765,7 +781,7 @@ private fn give_up(conn: Conn, e: Error) {
 private fn prepare_now(conn: Conn, sql: String) -> Statement! {
   // COM_STMT_PREPARE: the statement's number, then a description of each
   // value it takes and each column it gives.
-  conn.link.send(packet(0, octets([22]) + sql.to_bytes()))?
+  conn.link.send(packet(0, octets([22]) + sql.to_bytes()), after(conn.cfg.timeout))?
   let deadline = after(conn.cfg.timeout)
 
   let first = read_from(conn, empty(), 0, deadline)?
@@ -1140,7 +1156,7 @@ type Statement {
 
   // Frees the statement on the server. (COM_STMT_CLOSE has no answer.)
   fn release(self) -> ! {
-    self.db.link.send(closed([self.id]))?
+    self.db.link.send(closed([self.id]), after(self.db.cfg.timeout))?
   }
 }
 
@@ -1199,11 +1215,11 @@ private fn run_with(st: Statement, params: List[String?], known: Known) -> Outco
 
   if body.data.len() - 4 < 16777215 {
     body.seal()
-    st.db.link.send(body.done())?
+    st.db.link.send(body.done(), after(st.db.cfg.timeout))?
   } else {
     // 16 MB or more: several packets.
     let all = body.done()
-    st.db.link.send(packet(0, all.slice(4, all.len())))?
+    st.db.link.send(packet(0, all.slice(4, all.len())), after(st.db.cfg.timeout))?
   }
   answer(st.db, true, known)
 }
@@ -1361,7 +1377,7 @@ type Config {
     }
     if offered and self.ssl != "disable" {
       // SSLRequest: the first 32 bytes of the login, then the handshake.
-      plain.send(packet(seq, login_head(self, CLIENT_SSL)))?
+      plain.send(packet(seq, login_head(self, CLIENT_SSL)), deadline)?
       seq += 1
       let secured = self.secure(tcp) catch e {
         plain.shut()
@@ -1387,7 +1403,7 @@ type Config {
       body = body + cstr(self.database)
     }
     body = body + cstr(plugin) + attributes(self)
-    link.send(packet(seq, body))?
+    link.send(packet(seq, body), deadline)?
 
     let conn = Conn(link, self, greeting.id, greeting.version, -1, none, none, nothing_kept(self.statement_cache))
     authenticate(conn, plugin, greeting.nonce, encrypted, deadline) catch e {
@@ -1716,7 +1732,7 @@ private fn authenticate(conn: Conn, first_plugin: String, first_nonce: Bytes, en
       if plugin == "sha256_password" and not encrypted and conn.cfg.password != "" {
         reply = public_key_reply(conn, nonce, empty())?
       }
-      conn.link.send(packet(next, reply))?
+      conn.link.send(packet(next, reply), deadline)?
       continue
     }
 
@@ -1728,13 +1744,13 @@ private fn authenticate(conn: Conn, first_plugin: String, first_nonce: Bytes, en
 
       // 4: the whole password, which only an encrypted path may carry.
       if encrypted {
-        conn.link.send(packet(next, conn.cfg.password.to_bytes() + octets([0])))?
+        conn.link.send(packet(next, conn.cfg.password.to_bytes() + octets([0])), deadline)?
         continue
       }
       // The password encrypted with the server's key from a file; or a
       // request for the key (2), which comes next (see head 1 below).
       let reply = public_key_reply(conn, nonce, octets([2]))?
-      conn.link.send(packet(next, reply))?
+      conn.link.send(packet(next, reply), deadline)?
       continue
     }
 
@@ -1744,7 +1760,7 @@ private fn authenticate(conn: Conn, first_plugin: String, first_nonce: Bytes, en
       let sealed = crypto.rsa_encrypt(pem, xor_password(conn.cfg.password, nonce)) catch e {
         return Unavailable("mysql: the server's public key can't be used: {e.message}")
       }
-      conn.link.send(packet(next, sealed))?
+      conn.link.send(packet(next, sealed), deadline)?
       continue
     }
 

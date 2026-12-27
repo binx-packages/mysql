@@ -261,7 +261,7 @@ for shard in db.all() {
 | | Does |
 |---|---|
 | `?connect_timeout=5` | Gives up connecting and logging in after 5 seconds. |
-| `db.with_timeout(ms)` or `?timeout=ms` | Waits at most `ms` for each answer. Past it, the statement is stopped on the server (`KILL QUERY`, from a connection of its own), and the call fails with `Unavailable` and `e.fields["timeout"]` set to `"yes"`. That connection isn't used again: a pool replaces it. |
+| `db.with_timeout(ms)` or `?timeout=ms` | Waits at most `ms` for the server to take the statement, and at most `ms` for each answer. Past it, the statement is stopped on the server (`KILL QUERY`, from a connection of its own), and the call fails with `Unavailable` and `e.fields["timeout"]` set to `"yes"`. That connection isn't used again: a pool replaces it. |
 | `db.cancel()` | From another process, stops the statement this connection is running (`KILL QUERY`): it fails with `Failed` (error 1317, "query execution was interrupted"), and the connection stays usable. |
 
 Unlike PostgreSQL, MySQL's protocol can't tell a late answer from the next one on the same connection, so a connection that timed out is closed instead of reused.
