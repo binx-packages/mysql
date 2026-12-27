@@ -289,6 +289,44 @@ fn test_server_errors_have_kinds() -> ! {
 
 // ------------------------------------------------------------ transactions
 
+type Placed {
+  id: Int
+  city: String
+}
+
+// A transaction gives what its function gives.
+fn test_a_transaction_gives_a_value() -> ! {
+  let own = mysql.connect("{url()}?{tls()}")
+  let shared = mysql.pool("{url()}?{tls()}", 2)
+  for c in [own, shared] {
+    c.run("drop table if exists placed; create table placed (id int auto_increment primary key, city varchar(40) not null) engine=InnoDB")
+
+    let id = c.transaction(fn(tx) -> Int! {
+      tx.exec("insert into placed (city) values ('Laval')", [])
+      tx.one("select last_insert_id() as id", []).int("id") ?? 0
+    })
+    assert_eq(id, 1)
+
+    let order = c.transaction_with("serializable", fn(tx) -> Placed! {
+      tx.exec("insert into placed (city) values ('Gatineau')", [])
+      let row = tx.one("select id, city from placed where city = 'Gatineau'", [])
+      Placed(row.int("id") ?? 0, row.string("city") ?? "")
+    })
+    assert_eq(order, Placed(2, "Gatineau"))
+
+    let lost = c.transaction(fn(tx) -> Int! {
+      tx.exec("insert into placed (city) values ('Longueuil')", [])
+      return NotFound("no such customer")
+    }) catch NotFound {
+      -1
+    }
+    assert_eq(lost, -1)
+    assert_eq(c.one("select count(*) as n from placed", []).int("n") ?? 0, 2)
+    c.run("drop table placed")
+    c.close()
+  }
+}
+
 fn test_transactions_commit_or_roll_back() -> ! {
   let db = mysql.connect("{url()}?{tls()}")
   db.run("drop table if exists accounts; create table accounts (id int primary key, cents int not null) engine=InnoDB")

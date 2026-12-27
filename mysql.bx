@@ -336,14 +336,14 @@ type Conn {
   // Runs `work` in a transaction: committed if it succeeds, rolled back if
   // it fails (and the failure is given back). On a pool, one connection
   // serves the whole of it.
-  fn transaction(self, work: fn(Conn) -> !) -> ! {
+  fn transaction[T](self, work: fn(Conn) -> T!) -> T! {
     self.transaction_with("", work)
   }
 
   // `transaction` at an isolation level: "read uncommitted", "read
   // committed", "repeatable read" (MySQL's default) or "serializable". A
   // deadlock fails with Conflict (error 1213): run it again.
-  fn transaction_with(self, isolation: String, work: fn(Conn) -> !) -> ! {
+  fn transaction_with[T](self, isolation: String, work: fn(Conn) -> T!) -> T! {
     if isolation != "" and not has_text(["read uncommitted", "read committed", "repeatable read", "serializable"], isolation) {
       return Invalid("mysql: the isolation level is \"read uncommitted\", \"read committed\", \"repeatable read\" or \"serializable\", not \"{isolation}\"")
     }
@@ -352,12 +352,12 @@ type Conn {
     match self.link {
       Pooled(box) -> {
         let c = borrow_for(self, box)?
-        c.transaction_with(isolation, work) catch e {
-          give_back_after(c, box, e)
-          return e
+        let out: T! = c.transaction_with(isolation, work)
+        match out {
+          err(e) -> give_back_after(c, box, e)
+          _ -> give_back(c, box)
         }
-        give_back(c, box)
-        return
+        return out
       }
       _ -> {}
     }
@@ -368,14 +368,14 @@ type Conn {
     }
     self.run("start transaction")?
 
-    work(self) catch e {
+    let out: T! = work(self)
+    match out {
       // Undo, then fail with the same error. If even the rollback can't
       // reach the server, the server undoes it when the connection drops.
-      self.run("rollback") catch ignored {}
-      return e
+      err(_) -> self.run("rollback") catch _ {}
+      _ -> self.run("commit")?
     }
-
-    self.run("commit")?
+    out
   }
 
   // Where the connection stands: "idle", or "transaction" (inside one).

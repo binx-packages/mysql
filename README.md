@@ -168,6 +168,15 @@ db.transaction(fn(tx) -> ! {
 })
 ```
 
+It gives what the function gives, like Laravel's `DB::transaction`:
+
+```
+let id = db.transaction(fn(tx) -> Int! {
+  tx.exec("insert into orders (city) values (?)", [city])
+  tx.one("select last_insert_id() as id", []).int("id") ?? 0
+})
+```
+
 | Function | Does |
 |---|---|
 | `db.transaction(work)` | As above. On a pool, the whole transaction runs on one borrowed connection. |
