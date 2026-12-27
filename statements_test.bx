@@ -313,6 +313,25 @@ fn test_a_row_in_several_packets() -> ! {
   db.close()
 }
 
+// A question of 16 MB or more goes in several packets.
+fn test_a_value_in_several_packets() -> ! {
+  let admin = mysql.connect("mysql://root:root@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem")
+  if admin.is_mariadb() {
+    // It takes 16 MB at most, unless it's told otherwise.
+    let _ = admin.run("set global max_allowed_packet = 67108864")
+  }
+  admin.close()
+
+  let db = mysql.connect(AT)
+  let word = "a".repeat(16777210)
+  for long in [word, word + "bcdefghijk"] {
+    let row = db.one("select length(?) as n, right(?, 3) as last", [long, "Laval"])
+    assert_eq(n(row), long.len())
+    assert_eq(row.string("last") ?? "", "val")
+  }
+  db.close()
+}
+
 fn test_rows_whose_lengths_dont_add_up() {
   let text = mysql.Columns(1, Bytes.from_list([253, 0, 0, 0, 33, 0, 1, 0, 12, 0, 0, 0, 110]) ?? "".to_bytes())
   assert_eq(text.names(), ["n"])
