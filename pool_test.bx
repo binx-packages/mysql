@@ -285,6 +285,10 @@ fn heard_end(token: String, attrs: List[String]) {
 fn test_statements_are_traced() -> ! {
   let db = mysql.connect(url()).traced(heard_start, heard_end)
   db.one("select ? as v", ["secret value"])
+  match db.query("select ? from nowhere", ["secret value"]) {
+    ok(_) -> panic("rows from a table that isn't there")
+    err(e) -> assert_eq(e.fields["code"] ?? "", "1146")
+  }
   db.run("set @x = 1")
   match db.run("selec") {
     ok(_) -> {}
