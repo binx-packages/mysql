@@ -1,0 +1,129 @@
+/*
+  The columns of an answer: their names and types.
+*/
+
+import connection.wire.{Writer, empty, lenenc}
+
+/*
+  The columns of a result, packed in one piece of memory, since a connection
+  keeps many and copies them often. 12 bytes for each: its MySQL type (1), its
+  decimals (1), its flags (2), its character set (2; 63 is binary: BLOB,
+  BINARY, VARBINARY), and its name's length (2) and place (4). Then the names.
+*/
+type Columns {
+  count: Int
+  data: Bytes
+
+  @inline
+  fn kind(self, i: Int) -> Int {
+    self.data.byte(12 * i)
+  }
+
+  fn decimals(self, i: Int) -> Int {
+    self.data.byte(12 * i + 1)
+  }
+
+  @inline
+  fn unsigned(self, i: Int) -> Bool {
+    self.data.byte(12 * i + 2) & 32 != 0
+  }
+
+  fn charset(self, i: Int) -> Int {
+    self.data.uint16_le(12 * i + 4)
+  }
+
+  fn name(self, i: Int) -> String {
+    let at = self.data.int32_le(12 * i + 8)
+    self.data.slice(at, at + self.data.uint16_le(12 * i + 6)).to_string() ?? ""
+  }
+
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for i in 0..self.count {
+      out.push(self.name(i))
+    }
+    out
+  }
+
+  // Where the column `name` is; -1 when there is none. (The last one, when
+  // two have the same name, as in a `Row`.)
+  fn place(self, name: String) -> Int {
+    var at = self.count - 1
+    while at >= 0 {
+      if self.data.uint16_le(12 * at + 6) == name.len() and self.is_named(at, name) {
+        return at
+      }
+      at -= 1
+    }
+    -1
+  }
+
+  // Is `name`, as long as the name of column `i`, that name? Compared where
+  // it is: every query that fills a type looks for each of its columns.
+  private fn is_named(self, i: Int, name: String) -> Bool {
+    let size = name.len()
+    let from = self.data.int32_le(12 * i + 8)
+    var k = 0
+    while k < size and self.data.byte(from + k) == name.byte(k) {
+      k += 1
+    }
+    k == size
+  }
+}
+
+fn no_columns() -> Columns {
+  Columns(0, empty())
+}
+
+// Column definitions: catalog, schema, table, original table, name, original
+// name (all length-prefixed), then 12 fixed bytes.
+fn columns_of(defs: List[Bytes]) -> Columns {
+  var head = Writer()
+  var names = Writer()
+
+  for p in defs {
+    var at = 0
+    for _ in 0..4 {
+      let n = lenenc(p, at)
+      at = n.next + n.value
+    }
+    let name = lenenc(p, at)
+    let original = lenenc(p, name.next + name.value)
+    // The 12 bytes' own length, then the character set (2), the length (4),
+    // the type (1), flags (2), decimals (1).
+    at = original.next + original.value + 1
+
+    head.byte(p.byte(at + 6))
+    head.byte(p.byte(at + 9))
+    head.bytes(p.slice(at + 7, at + 9))
+    head.bytes(p.slice(at, at + 2))
+    head.byte(name.value & 255)
+    head.byte(name.value >> 8)
+    head.int32(12 * defs.len() + names.data.len())
+    names.bytes(p.slice(name.next, name.next + name.value))
+  }
+
+  head.bytes(names.done())
+  Columns(defs.len(), head.done())
+}
+
+// What a column's type is called in a message.
+fn type_name(cols: Columns, i: Int) -> String {
+  match cols.kind(i) {
+    1 -> "a TINYINT"
+    2 -> "a SMALLINT"
+    3 -> "an INT"
+    4 -> "a FLOAT"
+    5 -> "a DOUBLE"
+    7 -> "a TIMESTAMP"
+    8 -> "a BIGINT"
+    9 -> "a MEDIUMINT"
+    10 -> "a DATE"
+    11 -> "a TIME"
+    12 -> "a DATETIME"
+    16 -> "a BIT"
+    245 -> "JSON"
+    246 -> "a DECIMAL"
+    _ -> cols.charset(i) == 63 ? "bytes" : "text"
+  }
+}

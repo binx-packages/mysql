@@ -1,0 +1,105 @@
+/*
+  Who hears about each statement: OpenTelemetry's names for it.
+*/
+
+import connection.connections.{Conn}
+
+/*
+  Who hears about each statement: two functions, one called before it and
+  one after. observe.db_start and observe.db_end are such a pair, and turn
+  each statement into a client span and a duration in Prometheus:
+
+    let db = mysql.pool(url, 10)?.traced(observe.db_start, observe.db_end)
+
+  `start` gets the statement's attributes, named as OpenTelemetry's
+  database conventions name them, in pairs:
+
+    db.system.name      mysql, or mariadb
+    db.namespace        the database
+    db.operation.name   the SQL's first word: SELECT, INSERT, CALL...
+    db.query.text       the SQL, with its ?: the values are never sent
+    server.address      the host
+    server.port         the port
+
+  and gives back a token, handed to `end` with what happened:
+  `db.response.returned_rows` when the statement gave rows; and, when it
+  failed, `error.type` and `db.response.status_code` (the server's error
+  number, like 1062) and `error.message`.
+*/
+type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+extend Conn {
+  // A copy of the connection (or pool) whose statements are reported to
+  // `start` and `end`.
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Conn {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+}
+
+// Tells the tracer a statement starts; gives its token ("" without one).
+fn trace_start(conn: Conn, sql: String) -> String {
+  match conn.tracer {
+    none -> ""
+    some(t) -> {
+      let start = t.start
+      start([
+        "db.system.name", if conn.is_mariadb() { "mariadb" } else { "mysql" },
+        "db.namespace", conn.cfg.database,
+        "db.operation.name", operation_of(sql),
+        "db.query.text", sql,
+        "server.address", conn.cfg.host,
+        "server.port", "{conn.cfg.port}",
+      ])
+    }
+  }
+}
+
+// The statement ended well: with `rows` rows, or -1 for a statement that
+// gives none.
+fn trace_done(conn: Conn, token: String, rows: Int) {
+  match conn.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      end(token, if rows >= 0 { ["db.response.returned_rows", "{rows}"] } else { [] })
+    }
+  }
+}
+
+fn trace_failed(conn: Conn, token: String, e: Error) {
+  match conn.tracer {
+    none -> {}
+    some(t) -> {
+      let end = t.end
+      match e.fields["code"] {
+        some(code) -> end(token, ["error.type", code, "db.response.status_code", code, "error.message", e.message])
+        none -> end(token, ["error.type", kind_text(e.kind), "error.message", e.message])
+      }
+    }
+  }
+}
+
+// A failure's kind as text, for error.type.
+private fn kind_text(k: Failure) -> String {
+  match k {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// The SQL's first word, in capitals: what OpenTelemetry calls the operation.
+private fn operation_of(sql: String) -> String {
+  let words = sql.trim().split(" ")
+  let first = words[0].split("\n")[0]
+  first.upper()
+}

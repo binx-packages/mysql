@@ -1,0 +1,209 @@
+/*
+  Opening a connection: which server of the address, TCP, TLS, then the
+  login.
+*/
+
+import math
+import net
+import time
+import tls
+import connection.addresses.{Place}
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.login.{CLIENT_SSL, attributes, authenticate, greeting_of, login_head, scramble}
+import connection.server_errors.{server_error}
+import connection.settings.{Config}
+import connection.wire.{cstr, empty, lenenc_bytes, packet, read_packet}
+import connection.{links}
+import queries.kept.{nothing_kept}
+import queries.names.{quoted}
+
+extend Config {
+  /*
+    A connection to the first server in the address that answers and is of
+    the kind asked for. Tried in order (or in a random one with
+    load_balance_hosts=random); with prefer-standby, read-only servers
+    first, then any.
+  */
+  fn open(self) -> Conn! {
+    if self.hosts.len() <= 1 and self.session == "any" {
+      return self.open_one()
+    }
+
+    var order = self.hosts
+    if self.balance {
+      order = shuffled(order)
+    }
+    let passes = if self.session == "prefer-standby" { ["standby", "any"] } else { [self.session] }
+
+    var why = ""
+    for want in passes {
+      for p in order {
+        var c = self
+        c.host = p.host
+        c.port = p.port
+
+        let conn = c.open_one() catch e {
+          why = e.message
+          continue
+        }
+        if server_is(conn, want) {
+          return conn
+        }
+        conn.close()
+        why = "mysql: {p.host}:{p.port} isn't {kind_name(want)}"
+      }
+    }
+
+    Unavailable("mysql: no server in the address will do (target_session_attrs={self.session}): {why}")
+  }
+
+  // One server: `host` and `port`.
+  fn open_one(self) -> Conn! {
+    let deadline = after(self.connect_timeout)
+    let tcp = self.reach()?
+    let plain = links.Plain(tcp)
+
+    // The server speaks first: its greeting.
+    let hello = read_packet(plain, empty(), 0, deadline) catch e {
+      plain.shut()
+      return e
+    }
+    let g = hello.payload
+    if g.byte(0) == 255 {
+      plain.shut()
+      return server_error(g)
+    }
+    if g.byte(0) != 10 {
+      plain.shut()
+      return Unavailable("mysql: the server at {self.host}:{self.port} doesn't speak MySQL's protocol (version 10)")
+    }
+
+    let greeting = greeting_of(g)
+    var link = plain
+    var seq = 1
+
+    // TLS, when the server offers it (or it's required).
+    let offered = greeting.caps & CLIENT_SSL != 0
+    if self.ssl == "require" and not offered {
+      plain.shut()
+      return Unavailable("mysql: the server at {self.host}:{self.port} doesn't accept TLS, and ssl_mode=require asks for it")
+    }
+    if offered and self.ssl != "disable" {
+      // SSLRequest: the first 32 bytes of the login, then the handshake.
+      plain.send(packet(seq, login_head(self, CLIENT_SSL)), deadline)?
+      seq += 1
+      let secured = self.secure(tcp) catch e {
+        plain.shut()
+        return e
+      }
+      link = links.Secure(secured)
+    }
+    let encrypted = match link {
+      Secure(_) -> true
+      _ -> false
+    }
+
+    // The login: who, which database, and the answer to the greeting's
+    // challenge for the method the server named.
+    let plugin = if greeting.plugin == "" { "mysql_native_password" } else { greeting.plugin }
+    let reply = scramble(plugin, self.password, greeting.nonce, encrypted) catch e {
+      link.shut()
+      return e
+    }
+    var body = login_head(self, if encrypted { CLIENT_SSL } else { 0 })
+    body = body + cstr(self.user) + lenenc_bytes(reply)
+    if self.database != "" {
+      body = body + cstr(self.database)
+    }
+    body = body + cstr(plugin) + attributes(self)
+    link.send(packet(seq, body), deadline)?
+
+    let conn = Conn(link, self, greeting.id, greeting.version, -1, none, false, none, nothing_kept(self.statement_cache))
+    authenticate(conn, plugin, greeting.nonce, encrypted, deadline) catch e {
+      link.shut()
+      return e
+    }
+
+    // Text in UTF-8, all of it (4-byte characters, emoji, included), and
+    // times in UTC: a TIMESTAMP reads as the moment it holds.
+    var setup = "set names utf8mb4"
+    if self.collation != "" {
+      setup = setup + " collate " + quoted(self.collation)
+    }
+    setup = setup + ", time_zone = " + quoted(self.zone)
+    if self.sql_mode != "" {
+      setup = setup + ", sql_mode = " + quoted(self.sql_mode)
+    }
+    conn.run(setup) catch e {
+      link.shut()
+      return e
+    }
+    conn
+  }
+
+  // The TCP connection, within connect_timeout when there is one.
+  fn reach(self) -> net.Conn! {
+    if self.connect_timeout > 0 {
+      return net.connect_within(self.host, self.port, self.connect_timeout) catch e {
+        return Unavailable("mysql: {e.message}")
+      }
+    }
+
+    net.connect(self.host, self.port) catch e {
+      return Unavailable("mysql: {e.message}")
+    }
+  }
+
+  // TLS over `tcp`, the server's certificate always checked.
+  fn secure(self, tcp: net.Conn) -> tls.Conn! {
+    let c = tls.Client(self.ca, self.cert, self.key, [])
+    let deadline = if self.connect_timeout > 0 { time.now_ms() + self.connect_timeout } else { time.now_ms() + 60_000 }
+    tls.upgrade_using(tcp, self.host, c, deadline) catch e {
+      return Unavailable("mysql: {e.message}")
+    }
+  }
+}
+
+// The servers in a random order.
+private fn shuffled(xs: List[Place]) -> List[Place] {
+  var out = xs
+  var i = out.len() - 1
+  while i > 0 {
+    let j = math.random_int(0, i)
+    let t = out[i]
+    out[i] = out[j]
+    out[j] = t
+    i -= 1
+  }
+  out
+}
+
+// Is this server of the kind asked for (target_session_attrs)? MySQL and
+// MariaDB replicas run read-only (@@read_only), so read-only is a standby
+// and writable the primary. A server that can't say isn't.
+private fn server_is(conn: Conn, want: String) -> Bool {
+  if want == "any" {
+    return true
+  }
+  match conn.one("select @@global.read_only as ro", []) {
+    err(e) -> false
+    ok(r) -> {
+      let read_only = (r.int("ro") ?? 0) != 0
+      match want {
+        "read-write" -> not read_only
+        "primary" -> not read_only
+        _ -> read_only
+      }
+    }
+  }
+}
+
+private fn kind_name(want: String) -> String {
+  match want {
+    "read-write" -> "accepting writes"
+    "primary" -> "a primary (writable)"
+    "read-only" -> "read-only"
+    _ -> "a standby (read-only)"
+  }
+}

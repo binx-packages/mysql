@@ -1,0 +1,179 @@
+/*
+  What an address says, one setting after the other.
+*/
+
+import connection.addresses.{Place}
+import connection.{opening}
+
+// Everything an address says.
+type Config {
+  host: String
+  port: Int
+  user: String
+
+  // Never written out: `dump(cfg)` and logs show [hidden].
+  #[Sensitive]
+  password: String
+
+  database: String
+
+  // TLS: "prefer" (when the server offers it), "require" or "disable";
+  // the authorities to trust ("" for the system's), and a client
+  // certificate and key for servers that ask for one.
+  ssl: String
+  ca: String
+  cert: String
+  key: String
+
+  // The server's RSA public key (a PEM file), to send a password safely
+  // without TLS; or permission to ask the server for it (open to a
+  // man in the middle, so off unless asked).
+  public_key: String
+  fetch_key: Bool
+
+  // Sent as the connection's program_name, with your own attributes in
+  // pairs (performance_schema.session_connect_attrs shows them).
+  application: String
+  attrs: List[String]
+
+  // client_found_rows=yes: an UPDATE counts the rows it matched, even
+  // those it left as they were (as Go's clientFoundRows).
+  found_rows: Bool
+
+  // Set at every connection: the time zone ("+00:00", so a TIMESTAMP
+  // reads as the moment it holds), the collation (one of utf8mb4's: BinX
+  // text is UTF-8), and the SQL mode ("" keeps the server's).
+  zone: String
+  collation: String
+  sql_mode: String
+
+  // Time limits in milliseconds; 0 waits as long as it takes.
+  connect_timeout: Int      // reaching the server and logging in
+  timeout: Int              // how long BinX waits for each answer
+
+  // Every server in the address (host1:3306,host2:3306), tried in order;
+  // the first is also `host` and `port`.
+  hosts: List[Place]
+
+  // Which server will do: any, read-write, read-only, primary, standby or
+  // prefer-standby (as PostgreSQL's target_session_attrs).
+  session: String
+
+  // load_balance_hosts=random: the servers in a random order.
+  balance: Bool
+
+  // How many statements a connection remembers, to run the ones that repeat
+  // without sending and planning them again. 0: none.
+  statement_cache: Int = 100
+
+  // One setting from the address.
+  fn setting(self, key: String, value: String) -> Config! {
+    var c = self
+
+    if key == "ssl_mode" or key == "ssl-mode" or key == "sslmode" {
+      let v = value.lower().replace("_", "-")
+      if v == "disable" or v == "disabled" {
+        c.ssl = "disable"
+      } else if v == "prefer" or v == "preferred" {
+        c.ssl = "prefer"
+      } else if v == "require" or v == "required" or v == "verify-ca" or v == "verify-identity" or v == "verify-full" {
+        // BinX always checks the certificate fully.
+        c.ssl = "require"
+      } else {
+        return Invalid("mysql: ssl_mode must be disable, prefer or require, not \"{value}\"")
+      }
+
+    } else if key == "ssl_ca" or key == "sslrootcert" {
+      c.ca = value
+
+    } else if key == "ssl_cert" {
+      c.cert = value
+
+    } else if key == "ssl_key" {
+      c.key = value
+
+    } else if key == "server_public_key" {
+      c.public_key = value
+
+    } else if key == "allow_public_key_retrieval" {
+      if value != "yes" and value != "no" and value != "true" and value != "false" {
+        return Invalid("mysql: allow_public_key_retrieval must be yes or no, not \"{value}\"")
+      }
+      c.fetch_key = value == "yes" or value == "true"
+
+    } else if key == "application_name" {
+      c.application = value
+
+    } else if key == "connection_attributes" {
+      // name:value pairs, separated by commas, as Go's driver takes them.
+      var pairs: List[String] = []
+      for item in value.split(",") {
+        let colon = item.find(":") ?? -1
+        if colon <= 0 {
+          return Invalid("mysql: connection_attributes are name:value pairs separated by commas, like team:billing,region:qc, not \"{item}\"")
+        }
+        pairs.push(item.slice(0, colon))
+        pairs.push(item.slice(colon + 1, item.len()))
+      }
+      c.attrs = pairs
+
+    } else if key == "time_zone" {
+      c.zone = value
+
+    } else if key == "collation" {
+      if not value.starts_with("utf8mb4_") {
+        return Invalid("mysql: the collation must be one of utf8mb4's (BinX text is UTF-8), like utf8mb4_0900_ai_ci or utf8mb4_unicode_ci, not \"{value}\"")
+      }
+      c.collation = value
+
+    } else if key == "sql_mode" {
+      c.sql_mode = value
+
+    } else if key == "client_found_rows" {
+      if value != "yes" and value != "no" and value != "true" and value != "false" {
+        return Invalid("mysql: client_found_rows must be yes or no, not \"{value}\"")
+      }
+      c.found_rows = value == "yes" or value == "true"
+
+    } else if key == "connect_timeout" or key == "timeout" or key == "statement_cache" {
+      let n = value.to_int() ?? -1
+      if n < 0 {
+        return Invalid("mysql: {key} must be a whole number, not \"{value}\"")
+      }
+      if key == "connect_timeout" {
+        // In seconds, as the mysql client reads it.
+        c.connect_timeout = n * 1000
+      } else if key == "statement_cache" {
+        c.statement_cache = n
+      } else {
+        c.timeout = n
+      }
+
+    } else if key == "target_session_attrs" {
+      if not has_text(["any", "read-write", "read-only", "primary", "standby", "prefer-standby"], value) {
+        return Invalid("mysql: target_session_attrs must be any, read-write, read-only, primary, standby or prefer-standby, not \"{value}\"")
+      }
+      c.session = value
+
+    } else if key == "load_balance_hosts" {
+      if value != "disable" and value != "random" {
+        return Invalid("mysql: load_balance_hosts must be disable or random, not \"{value}\"")
+      }
+      c.balance = value == "random"
+
+    } else {
+      return Invalid("mysql: unknown setting \"{key}\" in the address (known: ssl_mode, ssl_ca, ssl_cert, ssl_key, server_public_key, allow_public_key_retrieval, connect_timeout, timeout, application_name, connection_attributes, client_found_rows, time_zone, collation, sql_mode, target_session_attrs, load_balance_hosts, statement_cache)")
+    }
+
+    c
+  }
+}
+
+private fn has_text(xs: List[String], x: String) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}

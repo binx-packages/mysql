@@ -1,0 +1,135 @@
+/*
+  Statements, sent. One with its values is prepared, run and freed the
+  first time, and kept by the server from then on; SQL without values goes
+  as it is, several statements at once if need be.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.tracing.{trace_done, trace_failed, trace_start}
+import connection.wire.{octets}
+import pool.lending.{borrow_for, give_back_after, give_back_as}
+import queries.answers.{Outcome, command, no_known}
+import queries.binding.{run_now, run_with}
+import queries.kept.{Kept, Plan, closed, group_for, learned}
+import queries.statements.{Statement, free, prepare_now}
+
+extend Conn {
+  // `run` on this connection, with all that the answer said.
+  @sql(sql)
+  private fn run_whole(self, sql: String) -> Outcome! {
+    let t = trace_start(self, sql)
+    let out = command(self, octets([3]) + sql.to_bytes()) catch e {
+      trace_failed(self, t, e)
+      return e
+    }
+    trace_done(self, t, -1)
+    out
+  }
+
+  // A statement with its values, which never go into the SQL's text: the
+  // server prepares it, then runs it with them.
+  @sql(sql)
+  fn execute(self, sql: String, params: List[String?]) -> Outcome! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let out = c.execute(sql, params) catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back_as(c, box, out.status)
+        return out
+      }
+      _ -> {}
+    }
+
+    match self.tracer {
+      none -> return execute_now(self, sql, params)
+      some(_) -> {}
+    }
+
+    let t = trace_start(self, sql)
+    let out = execute_now(self, sql, params) catch e {
+      trace_failed(self, t, e)
+      return e
+    }
+    trace_done(self, t, out.count())
+    out
+  }
+}
+
+/*
+  A statement seen for the first time is prepared, run and freed. The second
+  time the server keeps it, and from then on only its number and the values
+  travel: one trip instead of two, and nothing to read and plan again.
+  `?statement_cache=0` in the address turns this off.
+*/
+@sql(sql)
+private fn execute_now(conn: Conn, sql: String, params: List[String?]) -> Outcome! {
+  if conn.kept.len() == 0 {
+    return execute_once(conn, sql, params)
+  }
+
+  let group = group_for(conn.kept, sql)
+  var kept = Kept()
+  match group.receive_within(0).value() {
+    some(k) -> kept = k
+    // Another process that uses this connection has it right now.
+    none -> return execute_once(conn, sql, params)
+  }
+
+  let at = kept.find(sql)
+  if at < 0 {
+    // The first time.
+    kept.add(sql, conn.cfg.statement_cache / conn.kept.len())
+    group.send(kept)
+    return execute_once(conn, sql, params)
+  }
+
+  let plan = kept.plans[at]
+  let old = kept.closing
+  kept.closing = []
+  group.send(kept)
+
+  if old.len() > 0 {
+    conn.link.send(closed(old), after(conn.cfg.timeout))?
+  }
+
+  if plan.id == 0 {
+    let st = prepare_now(conn, sql)?
+    learned(group, Plan(sql, st.id, st.params))
+    return run_with(st, params, no_known())
+  }
+
+  let st = Statement(conn, plan.id, sql, plan.params)
+  let out = run_with(st, params, plan.known) catch e {
+    // The server no longer has it, or can't use it as it is (nothing ran):
+    // it's forgotten, and runs as if it were new.
+    let code = e.fields["code"] ?? ""
+    if code == "1243" or code == "1615" {
+      learned(group, Plan(sql))
+      return execute_once(conn, sql, params)
+    }
+    return e
+  }
+  if out.known.defs != plan.known.defs {
+    learned(group, Plan(sql, plan.id, plan.params, out.known))
+  }
+  out
+}
+
+@sql(sql)
+private fn execute_once(conn: Conn, sql: String, params: List[String?]) -> Outcome! {
+  let st = prepare_now(conn, sql)?
+  let out = run_now(st, params) catch e {
+    // Freed even after a failure, unless the connection is gone.
+    match e.fields["broken"] {
+      some(_) -> {}
+      none -> free(st)
+    }
+    return e
+  }
+  free(st)
+  out
+}

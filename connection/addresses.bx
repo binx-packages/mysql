@@ -1,0 +1,165 @@
+/*
+  Addresses: mysql://user:password@host:port/database?setting=value, read
+  into a Config.
+*/
+
+import connection.settings.{Config}
+
+// A server in the address.
+type Place {
+  host: String
+  port: Int
+}
+
+/*
+  mysql://user:password@host:port/database?setting=value&...
+
+  mariadb:// works too. Several servers: host1:3306,host2:3306. A password
+  with @, : or / in it is written with % escapes (p%40ss for p@ss).
+*/
+fn parse_url(url: String) -> Config! {
+  var rest = ""
+  if url.starts_with("mysql://") {
+    rest = url.slice(8, url.len())
+  } else if url.starts_with("mariadb://") {
+    rest = url.slice(10, url.len())
+  } else {
+    return Invalid("mysql: the address must start with mysql:// or mariadb://, like mysql://user:password@localhost:3306/shop")
+  }
+
+  var cfg = Config("localhost", 3306, "", "", "", "prefer", "", "", "", "", false, "binx", [], false, "+00:00", "", "", 0, 0, [], "any", false)
+
+  // The settings, after `?`.
+  match rest.find("?") {
+    none -> {}
+    some(q) -> {
+      for pair in rest.slice(q + 1, rest.len()).split("&") {
+        let eq = pair.find("=") ?? pair.len()
+        let key = pair.slice(0, eq)
+        let value = decode(pair.slice(if eq < pair.len() { eq + 1 } else { eq }, pair.len()))
+        cfg = cfg.setting(key, value)?
+      }
+      rest = rest.slice(0, q)
+    }
+  }
+
+  // The database, after the first `/`.
+  match rest.find("/") {
+    none -> {}
+    some(slash) -> {
+      cfg.database = decode(rest.slice(slash + 1, rest.len()))
+      rest = rest.slice(0, slash)
+    }
+  }
+
+  // user:password@ (the last @: a password may hold one, written %40).
+  let at = last(rest, 64)
+  if at >= 0 {
+    let info = rest.slice(0, at)
+    rest = rest.slice(at + 1, rest.len())
+
+    match info.find(":") {
+      none -> cfg.user = decode(info)
+      some(colon) -> {
+        cfg.user = decode(info.slice(0, colon))
+        cfg.password = decode(info.slice(colon + 1, info.len()))
+      }
+    }
+  }
+
+  if cfg.user == "" {
+    return Invalid("mysql: the address needs a user: mysql://user:password@host/database")
+  }
+
+  // host:port, or [an IPv6 address]:port; several, separated by commas.
+  var hosts: List[Place] = []
+  for part in rest.split(",") {
+    hosts.push(place_of(part)?)
+  }
+  cfg.hosts = hosts
+  cfg.host = hosts[0].host
+  cfg.port = hosts[0].port
+  cfg
+}
+
+// host:port, or [an IPv6 address]:port; localhost and 3306 when left out.
+private fn place_of(text: String) -> Place! {
+  var rest = text
+  var host = ""
+  var port = 3306
+
+  if rest.starts_with("[") {
+    let close = rest.find("]") ?? rest.len()
+    host = rest.slice(1, close)
+    rest = rest.slice(if close < rest.len() { close + 1 } else { close }, rest.len())
+    if rest.starts_with(":") {
+      port = rest.slice(1, rest.len()).to_int() ?? -1
+    }
+  } else {
+    let colon = last(rest, 58)
+    if colon >= 0 {
+      host = rest.slice(0, colon)
+      port = rest.slice(colon + 1, rest.len()).to_int() ?? -1
+    } else {
+      host = rest
+    }
+  }
+
+  if host == "" {
+    host = "localhost"
+  }
+  if port < 1 or port > 65535 {
+    return Invalid("mysql: the port in the address must be a number from 1 to 65535")
+  }
+  Place(host, port)
+}
+
+// The last position of byte `b` in `s`, or -1.
+private fn last(s: String, b: Int) -> Int {
+  var i = s.len() - 1
+  while i >= 0 {
+    if s.byte(i) == b {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+// Undoes %XX escapes (a password with an @ is written %40). A % that isn't
+// one stays.
+private fn decode(s: String) -> String {
+  if not s.contains("%") {
+    return s
+  }
+
+  var out: List[Int] = []
+  var i = 0
+
+  while i < s.len() {
+    let c = s.byte(i)
+    if c == 37 and i + 2 < s.len() and hex(s.byte(i + 1)) >= 0 and hex(s.byte(i + 2)) >= 0 {
+      out.push(hex(s.byte(i + 1)) * 16 + hex(s.byte(i + 2)))
+      i += 3
+    } else {
+      out.push(c)
+      i += 1
+    }
+  }
+
+  String.from_bytes(out) ?? s
+}
+
+// A hex digit's value, or -1.
+private fn hex(c: Int) -> Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  -1
+}

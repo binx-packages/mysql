@@ -1,0 +1,67 @@
+/*
+  The server's errors: from an error number to a BinX failure kind.
+*/
+
+/*
+  An ERR packet as a BinX failure: 0xFF, the error number, # and the
+  SQLSTATE, the message. The number and SQLSTATE go in e.fields["code"]
+  and e.fields["sqlstate"]:
+
+    Conflict        a duplicate (1062), a foreign key (1451, 1452), a
+                    deadlock (1213) or lock wait (1205): run it again
+    Invalid         bad data: too long, NULL in a NOT NULL column, out of
+                    range (SQLSTATE 22..., 23...)
+    Unauthorized    a wrong user or password (1045, 1698)
+    Forbidden       no permission (1044, 1142, 1143, 1227)
+    NotFound        no such table, column or database (1146, 1054, 1049)
+    Unavailable     the server is read-only (1290, a replica), shutting
+                    down, or out of connections
+    Failed          anything else (a syntax error is 1064)
+*/
+fn server_error(p: Bytes) -> Error {
+  var out: Error? = none
+  raise(p) catch e { out = e }
+  out ?? panic("mysql: an error packet that isn't one")
+}
+
+private fn raise(p: Bytes) -> ! {
+  let number = p.uint16_le(1)
+  var state = ""
+  var from = 3
+  if p.len() > 3 and p.byte(3) == 35 {
+    state = p.slice(4, 9).to_string() ?? ""
+    from = 9
+  }
+  let said = p.slice(from, p.len()).to_string() ?? "error"
+  let text = "mysql: {said} [{number}]"
+  let fields: Map[String, String] = {"code": "{number}", "sqlstate": state, "message": said}
+
+  if has_int([1062, 1586, 1451, 1452, 1213, 1205, 1020, 1022, 1557, 1761, 1762], number) {
+    return Conflict(text, fields)
+  }
+  if has_int([1045, 1698, 1251], number) {
+    return Unauthorized(text, fields)
+  }
+  if has_int([1044, 1142, 1143, 1227, 1370, 1410], number) {
+    return Forbidden(text, fields)
+  }
+  if has_int([1146, 1054, 1049, 1305, 1091, 1176], number) {
+    return NotFound(text, fields)
+  }
+  if has_int([1290, 1836, 1040, 1053, 1203, 1129, 1130, 1159, 1160, 1161], number) {
+    return Unavailable(text, fields)
+  }
+  if state.starts_with("22") or state.starts_with("23") {
+    return Invalid(text, fields)
+  }
+  Failed(text, fields)
+}
+
+private fn has_int(xs: List[Int], x: Int) -> Bool {
+  for y in xs {
+    if y == x {
+      return true
+    }
+  }
+  false
+}

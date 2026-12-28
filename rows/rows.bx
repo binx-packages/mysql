@@ -1,0 +1,128 @@
+/*
+  A row, its columns read by name.
+*/
+
+import time
+import rows.columns.{Columns}
+import rows.times.{moment}
+
+// One row of a result. Read its columns by name: `row.string("name")`.
+type Row {
+  names: List[String]
+  index: Map[String, Int]
+  cols: Columns
+
+  // The values as the text protocol writes them (numbers and dates as
+  // text, BLOBs as their bytes); none is NULL.
+  values: List[Bytes?]
+
+  // The column `name` as text; none if it is NULL. A BLOB that isn't
+  // UTF-8 stops the program: read it with `bytes`.
+  fn string(self, name: String) -> String? {
+    let i = self.position(name)
+    match self.values[i] {
+      none -> none
+      some(v) -> v.to_string() ?? wrong_text(name, "{v.len()} bytes that aren't UTF-8", "text (read it with row.bytes)")
+    }
+  }
+
+  // The column `name` as an Int; none if it is NULL.
+  fn int(self, name: String) -> Int? {
+    match self.string(name) {
+      none -> none
+      some(s) -> s.to_int() ?? wrong(name, s, "an Int")
+    }
+  }
+
+  // The column `name` as a Float; none if it is NULL.
+  fn float(self, name: String) -> Float? {
+    match self.string(name) {
+      none -> none
+      some(s) -> s.to_float() ?? wrong_float(name, s)
+    }
+  }
+
+  // The column `name` as a Decimal (exact: for money and DECIMAL); none if
+  // it is NULL.
+  fn decimal(self, name: String) -> Decimal? {
+    match self.string(name) {
+      none -> none
+      some(s) -> s.to_decimal() ?? wrong_decimal(name, s)
+    }
+  }
+
+  // The column `name` (BOOLEAN, which MySQL stores as TINYINT, or BIT(1))
+  // as a Bool; none if it is NULL.
+  fn bool(self, name: String) -> Bool? {
+    let i = self.position(name)
+    match self.values[i] {
+      none -> none
+      some(v) -> {
+        // BIT(1) comes as one byte, 0 or 1.
+        if self.cols.kind(i) == 16 and v.len() == 1 {
+          return v.byte(0) != 0
+        }
+        let s = v.to_string() ?? ""
+        if s != "0" and s != "1" {
+          let _ = wrong(name, s, "a Bool (0 or 1)")
+        }
+        s == "1"
+      }
+    }
+  }
+
+  // The column `name` as Bytes, exactly as stored (BLOB, BINARY, any
+  // column); none if it is NULL.
+  fn bytes(self, name: String) -> Bytes? {
+    self.values[self.position(name)]
+  }
+
+  // The column `name` (DATETIME, TIMESTAMP or DATE) as a time.Time, read
+  // as UTC; none if it is NULL. The connection's time zone is UTC (see
+  // `connect`), so a TIMESTAMP is the moment it holds.
+  fn timestamp(self, name: String) -> time.Time? {
+    match self.string(name) {
+      none -> none
+      some(s) -> {
+        if s.starts_with("0000-00-00") {
+          let _ = wrong(name, s, "a date (MySQL's zero date isn't one)")
+        }
+        moment(s) ?? wrong_time(name, s)
+      }
+    }
+  }
+
+  // The names of the row's columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.names
+  }
+
+  private fn position(self, name: String) -> Int {
+    match self.index[name] {
+      some(i) -> i
+      none -> panic("mysql: no column \"{name}\" in this row (its columns: {self.names.join(", ")})")
+    }
+  }
+}
+
+// A value that isn't what the program asked for: a mistake in the program
+// (the wrong column or getter), so it stops, saying what the value was.
+private fn wrong(name: String, value: String, want: String) -> Int {
+  panic("mysql: column \"{name}\" holds {value}, which isn't {want}")
+}
+
+private fn wrong_text(name: String, value: String, want: String) -> String {
+  panic("mysql: column \"{name}\" holds {value}, which isn't {want}")
+}
+
+private fn wrong_float(name: String, value: String) -> Float {
+  panic("mysql: column \"{name}\" holds {value}, which isn't a Float")
+}
+
+private fn wrong_decimal(name: String, value: String) -> Decimal {
+  panic("mysql: column \"{name}\" holds {value}, which isn't a Decimal")
+}
+
+private fn wrong_time(name: String, value: String) -> time.Time {
+  panic("mysql: column \"{name}\" holds {value}, which isn't a time BinX can read (YYYY-MM-DD HH:MM:SS, from 1677 to 2262)")
+}

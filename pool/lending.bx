@@ -1,0 +1,62 @@
+/*
+  A connection taken from a pool, and given back.
+*/
+
+import connection.connections.{Conn}
+import pool.pooling.{Ask, borrow}
+
+extend Conn {
+  // Takes a connection of the pool for yourself: for a prepared statement, a
+  // cancel, or several calls in a row on one connection. Give it back with
+  // `close()`.
+  fn acquire(self) -> Conn! {
+    match self.link {
+      Pooled(box) -> borrow_for(self, box)
+      _ -> Invalid("mysql: acquire takes a connection from a pool (mysql.pool)")
+    }
+  }
+}
+
+// After a failure: a connection the failure broke goes back to be
+// closed; any other is given back as usual.
+fn give_back_after(conn: Conn, box: Channel[Ask], e: Error) {
+  match e.fields["broken"] {
+    some(_) -> box.send(pooling.Give(conn.lent, false))
+    none -> give_back(conn, box)
+  }
+}
+
+// Borrows a connection for `db`'s work: it reports to `db`'s tracer.
+fn borrow_for(conn: Conn, box: Channel[Ask]) -> Conn! {
+  var c = borrow(box)?
+  c.tracer = conn.tracer
+  c.cfg.timeout = conn.cfg.timeout
+  c
+}
+
+// Gives it back after an answer, which said where the connection stands
+// (its flag 1: inside a transaction): the server isn't asked again.
+fn give_back_as(conn: Conn, box: Channel[Ask], status: Int) {
+  if status & 1 == 0 {
+    box.send(pooling.Give(conn.lent, true))
+  } else {
+    give_back(conn, box)
+  }
+}
+
+// Gives a borrowed connection back: idle again if it's healthy (after
+// rolling back a transaction left open), closed if it's broken.
+fn give_back(conn: Conn, box: Channel[Ask]) {
+  // Without its tracer: rolling back for the pool isn't your statement.
+  let mine = Conn(conn.link, conn.cfg, conn.id, conn.version, -1, none, false, none, conn.kept)
+
+  let healthy = match mine.status() {
+    ok(status) -> match status {
+      Idle -> true
+      InTransaction -> (mine.run("rollback") catch failed { -1 }) >= 0
+    }
+    err(_) -> false
+  }
+
+  box.send(pooling.Give(conn.lent, healthy))
+}

@@ -4,6 +4,7 @@
 import env
 import mysql
 import time
+import connection.{tracing}
 
 // The test user: caching_sha2_password on MySQL, the native method on
 // MariaDB, with a password full of characters to escape.
@@ -74,7 +75,7 @@ fn test_a_full_login_without_tls_needs_the_servers_key() -> ! {
   // or a key...
   let sha = "mysql://sha256_user:sha256%20secret@127.0.0.1:26306/shop"
   let e = failure(mysql.connect("{sha}?ssl_mode=disable"))
-  assert_eq(mysql.kind_text(e.kind), "Forbidden")
+  assert_eq(tracing.kind_text(e.kind), "Forbidden")
   assert(e.message.contains("server_public_key"), e.message)
 
   // ...and works with the key from a file, or asked from the server.
@@ -91,11 +92,11 @@ fn test_a_full_login_without_tls_needs_the_servers_key() -> ! {
 
 fn test_wrong_passwords_and_missing_databases() -> ! {
   let e = failure(mysql.connect("mysql://caching_user:wrong@127.0.0.1:26306/shop?{tls()}"))
-  assert_eq(mysql.kind_text(e.kind), "Unauthorized")
+  assert_eq(tracing.kind_text(e.kind), "Unauthorized")
   assert_eq(e.fields["code"] ?? "", "1045")
 
   let nowhere = failure(mysql.connect("mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/nowhere?{tls()}"))
-  assert_eq(mysql.kind_text(nowhere.kind), "Forbidden")
+  assert_eq(tracing.kind_text(nowhere.kind), "Forbidden")
 }
 
 fn test_a_user_that_requires_tls() -> ! {
@@ -103,7 +104,7 @@ fn test_a_user_that_requires_tls() -> ! {
   // Without TLS: MySQL wants the whole password, which BinX won't send
   // in clear text; MariaDB refuses the login itself.
   let plain = failure(mysql.connect("{tls_only}?ssl_mode=disable"))
-  assert_eq(mysql.kind_text(plain.kind), if mariadb() { "Unauthorized" } else { "Forbidden" })
+  assert_eq(tracing.kind_text(plain.kind), if mariadb() { "Unauthorized" } else { "Forbidden" })
   mysql.connect("{tls_only}?{tls()}").close()
 
   // An empty password, and no database.
@@ -113,13 +114,13 @@ fn test_a_user_that_requires_tls() -> ! {
 fn test_certificates_are_checked() -> ! {
   // The system's authorities don't know the test one.
   let e = failure(mysql.connect("{url()}?ssl_mode=require"))
-  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert_eq(tracing.kind_text(e.kind), "Unavailable")
   let stranger = failure(mysql.connect("{url()}?ssl_mode=require&ssl_ca=tests/data/stranger-ca.pem"))
-  assert_eq(mysql.kind_text(stranger.kind), "Unavailable")
+  assert_eq(tracing.kind_text(stranger.kind), "Unavailable")
 
   // With prefer too: a certificate that fails is refused, never skipped.
   let prefer = failure(mysql.connect("{url()}?ssl_mode=prefer&ssl_ca=tests/data/stranger-ca.pem"))
-  assert_eq(mysql.kind_text(prefer.kind), "Unavailable")
+  assert_eq(tracing.kind_text(prefer.kind), "Unavailable")
 }
 
 fn test_settings_sent_when_connecting() -> ! {
@@ -176,14 +177,14 @@ fn test_queries_values_and_nulls() -> ! {
   counting.close()
 
   // one(): none, or too many.
-  assert_eq(mysql.kind_text(failed_rows(db.query("select * from nowhere", [])).kind), "NotFound")
+  assert_eq(tracing.kind_text(failed_rows(db.query("select * from nowhere", [])).kind), "NotFound")
   match db.one("select * from people where name = ?", ["Nobody"]) {
     ok(_) -> panic("a row")
-    err(e) -> assert_eq(mysql.kind_text(e.kind), "NotFound")
+    err(e) -> assert_eq(tracing.kind_text(e.kind), "NotFound")
   }
   match db.one("select * from people", []) {
     ok(_) -> panic("one row")
-    err(e) -> assert_eq(mysql.kind_text(e.kind), "Conflict")
+    err(e) -> assert_eq(tracing.kind_text(e.kind), "Conflict")
   }
 
   // run: several statements; a SELECT among them reads as text.
@@ -263,19 +264,19 @@ fn test_server_errors_have_kinds() -> ! {
   db.exec("insert into unique_names values (?, ?)", ["Ana", "1"])
 
   let dup = failed(db.exec("insert into unique_names values (?, ?)", ["Ana", "2"]))
-  assert_eq(mysql.kind_text(dup.kind), "Conflict")
+  assert_eq(tracing.kind_text(dup.kind), "Conflict")
   assert_eq(dup.fields["code"] ?? "", "1062")
   assert(dup.message.starts_with("mysql: Duplicate entry 'Ana'"), dup.message)
 
   let long = failed(db.exec("insert into unique_names values (?, ?)", ["a name far too long", "2"]))
-  assert_eq(mysql.kind_text(long.kind), "Invalid")
+  assert_eq(tracing.kind_text(long.kind), "Invalid")
 
   let syntax = failed(db.run("selec 1"))
-  assert_eq(mysql.kind_text(syntax.kind), "Failed")
+  assert_eq(tracing.kind_text(syntax.kind), "Failed")
   assert_eq(syntax.fields["code"] ?? "", "1064")
 
   let missing = failed(db.exec("insert into nowhere values (1)", []))
-  assert_eq(mysql.kind_text(missing.kind), "NotFound")
+  assert_eq(tracing.kind_text(missing.kind), "NotFound")
 
   // After a failure the connection still works.
   assert_eq(db.one("select 1 as one", []).int("one") ?? 0, 1)
@@ -283,7 +284,7 @@ fn test_server_errors_have_kinds() -> ! {
 
   // No permission.
   let reader = mysql.connect("mysql://reader:reader%20secret@127.0.0.1:26306/shop?{tls()}")
-  assert_eq(mysql.kind_text(failed(reader.exec("delete from unique_names", [])).kind), "Forbidden")
+  assert_eq(tracing.kind_text(failed(reader.exec("delete from unique_names", [])).kind), "Forbidden")
   reader.close()
 }
 
@@ -466,7 +467,7 @@ fn test_bytes_that_arent_text() -> ! {
 fn test_a_client_certificate() -> ! {
   // A user created with REQUIRE X509: refused without a certificate.
   let cert_user = "mysql://cert_user:cert%20secret@127.0.0.1:26306/shop?{tls()}"
-  assert_eq(mysql.kind_text(failure(mysql.connect(cert_user)).kind), "Unauthorized")
+  assert_eq(tracing.kind_text(failure(mysql.connect(cert_user)).kind), "Unauthorized")
   let db = mysql.connect(cert_user + "&ssl_cert=tests/data/client.pem&ssl_key=tests/data/client.key")
   assert_eq(db.one("select current_user() as who", []).string("who") ?? "", "cert_user@%")
   db.close()

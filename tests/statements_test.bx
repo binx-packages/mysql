@@ -5,6 +5,8 @@
 
 import mysql
 import time
+import queries.{kept}
+import rows.{columns, times}
 
 let AT = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 
@@ -36,7 +38,7 @@ type Moments {
 // The number the server keeps a statement under for this connection: 0 when
 // it was seen once, -1 when it's unknown.
 private fn number(db: mysql.Conn, sql: String) -> Int {
-  let group = mysql.group_for(db.kept, sql)
+  let group = kept.group_for(db.kept, sql)
   let kept = group.receive() ?? mysql.Kept()
   group.send(kept)
   let at = kept.find(sql)
@@ -143,7 +145,7 @@ fn test_a_server_that_forgot() -> ! {
   for i in 0..3 {
     let _ = db.query(q, ["{i}"])
   }
-  mysql.learned(mysql.group_for(db.kept, q), mysql.Plan(q, 999999, 1))
+  kept.learned(kept.group_for(db.kept, q), mysql.Plan(q, 999999, 1))
   assert_eq(n(db.one(q, ["7"])), 7)
   assert_eq(number(db, q), 0)
   assert_eq(n(db.one(q, ["8"])), 8)
@@ -178,10 +180,10 @@ fn test_two_processes_at_the_same_moment() -> ! {
 
   // Someone else has the group: the query runs without it, and leaves
   // nothing behind in it.
-  let group = mysql.group_for(db.kept, q)
+  let group = kept.group_for(db.kept, q)
   let held = group.receive() ?? mysql.Kept()
   assert_eq(n(db.one(q, ["9"])), 9)
-  mysql.learned(group, mysql.Plan(q))
+  kept.learned(group, mysql.Plan(q))
   match group.receive_within(0).value() {
     none -> {}
     some(_) -> panic("the group should be taken")
@@ -190,7 +192,7 @@ fn test_two_processes_at_the_same_moment() -> ! {
   assert_eq(n(db.one(q, ["5"])), 5)
 
   // Forgotten meanwhile: nothing to learn.
-  mysql.learned(group, mysql.Plan("select 1 as other", 3))
+  kept.learned(group, mysql.Plan("select 1 as other", 3))
   assert_eq((group.receive() ?? mysql.Kept()).find("select 1 as other"), -1)
   db.close()
 }
@@ -273,9 +275,9 @@ fn test_the_parts_of_a_block() {
   assert_eq(block.size(), 2)
   assert(block.bool_now(0, 0))
   assert(not block.bool_now(1, 0))
-  assert_eq(mysql.Block(mysql.no_columns(), "".to_bytes(), []).size(), 0)
-  assert_eq(mysql.type_name(mysql.Columns(1, Bytes.from_list([245, 0]) ?? "".to_bytes()), 0), "JSON")
-  match mysql.moment_at("".to_bytes(), 0, 0) {
+  assert_eq(mysql.Block(columns.no_columns(), "".to_bytes(), []).size(), 0)
+  assert_eq(columns.type_name(mysql.Columns(1, Bytes.from_list([245, 0]) ?? "".to_bytes()), 0), "JSON")
+  match times.moment_at("".to_bytes(), 0, 0) {
     none -> {}
     some(_) -> panic("a zero date isn't a moment")
   }

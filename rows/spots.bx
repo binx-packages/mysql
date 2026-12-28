@@ -1,0 +1,101 @@
+/*
+  Where each value is in the rows that arrived.
+*/
+
+import connection.wire.{lenenc}
+import rows.columns.{Columns}
+
+// Why `Rows.read` stopped: it needs more bytes, the rows are over, the next
+// one comes in several packets, or a row's lengths don't add up.
+let MORE = 0
+let OVER = 1
+let HUGE = 2
+let BROKEN = 3
+
+// Where each value of the rows in a piece starts; -1 for NULL.
+type Rows {
+  at: List[Int] = []
+
+  // After the last whole row read.
+  next: Int = 0
+  stop: Int = 0
+
+  // Reads the rows that follow each other from `from` on.
+  var fn read(self, buf: Bytes, from: Int, cols: Columns) {
+    let end = buf.len()
+    var at = from
+    self.stop = MORE
+
+    while end - at >= 5 {
+      let n = buf.int32_le(at) & 16777215
+      let kind = buf.byte(at + 4)
+      if n == 16777215 {
+        self.stop = HUGE
+        break
+      }
+      if kind == 254 or kind == 255 {
+        self.stop = OVER
+        break
+      }
+
+      let next = at + 4 + n
+      if next > end {
+        break
+      }
+      if cols.count > 0 {
+        self.values(buf, at + 4, next, cols)
+        if self.stop == BROKEN {
+          break
+        }
+      }
+      at = next
+    }
+
+    self.next = at
+  }
+
+  // One row of the binary protocol, from `start` to `end`: a zero, a bitmap
+  // of NULLs (offset by 2 bits), then each value in its type's form.
+  var fn values(self, p: Bytes, start: Int, end: Int, cols: Columns) {
+    var at = start + 1 + (cols.count + 9) / 8
+
+    for i in 0..cols.count {
+      if at > end {
+        break
+      }
+      let bit = i + 2
+      if p.byte(start + 1 + bit / 8) & (1 << (bit % 8)) != 0 {
+        self.at.push(-1)
+        continue
+      }
+
+      self.at.push(at)
+      let t = cols.kind(i)
+      if t == 3 or t == 9 or t == 4 {
+        at += 4
+      } else if t == 8 or t == 5 {
+        at += 8
+      } else if t == 1 {
+        at += 1
+      } else if t == 2 or t == 13 {
+        at += 2
+      } else if at == end {
+        // No room for its length.
+        at += 1
+      } else if t == 7 or t == 10 or t == 12 or t == 11 {
+        at += 1 + p.byte(at)
+      } else if p.byte(at) < 251 {
+        at += 1 + p.byte(at)
+      } else if at + 9 > end {
+        at = end + 1
+      } else {
+        let len = lenenc(p, at)
+        at = len.next + len.value
+      }
+    }
+
+    if at != end and cols.count > 0 {
+      self.stop = BROKEN
+    }
+  }
+}

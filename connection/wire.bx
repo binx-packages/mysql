@@ -1,0 +1,200 @@
+/*
+  MySQL's packets, byte by byte: taking what arrived apart, and writing
+  what is sent.
+*/
+
+import connection.links.{Link}
+
+// A whole packet, its sequence number, and where the next one starts in
+// the bytes read so far.
+type Read {
+  payload: Bytes
+  seq: Int
+  buf: Bytes
+  at: Int
+}
+
+// The next whole packet from the bytes in `buf` from `at`, reading more
+// from the server as needed. A payload of exactly 16 MB - 1 continues in
+// the next packet.
+fn read_packet(link: Link, start: Bytes, from: Int, deadline: Int) -> Read! {
+  var buf = start
+  var at = from
+  var payload = empty()
+  var seq = 0
+
+  while true {
+    while buf.len() - at < 4 {
+      buf = more(link, buf, at, deadline)?
+      at = 0
+    }
+    let n = buf.byte(at) | (buf.byte(at + 1) << 8) | (buf.byte(at + 2) << 16)
+    seq = buf.byte(at + 3)
+    while buf.len() - at < 4 + n {
+      buf = more(link, buf, at, deadline)?
+      at = 0
+    }
+    let part = buf.slice(at + 4, at + 4 + n)
+    payload = payload.len() == 0 ? part : payload + part
+    at += 4 + n
+    if n < 16777215 {
+      break
+    }
+  }
+
+  if payload.len() == 0 {
+    return Unavailable("mysql: the server sent an empty packet", {"broken": "yes"})
+  }
+  Read(payload, seq, buf, at)
+}
+
+// What's left of `buf` from `at`, and the next bytes from the server.
+fn more(link: Link, buf: Bytes, at: Int, deadline: Int) -> Bytes! {
+  match link.recv(deadline)? {
+    none -> Unavailable("mysql: the server closed the connection", {"broken": "yes"})
+    some(chunk) -> buf.slice(at, buf.len()) + chunk
+  }
+}
+
+// An OK packet: 0 (or 0xFE when it ends rows), the rows changed, the last
+// AUTO_INCREMENT id, the server's status flags.
+type Ok {
+  affected: Int
+  insert_id: Int
+  status: Int
+}
+
+fn ok_packet(p: Bytes) -> Ok {
+  // An EOF (0xFE, warnings, status), from a server that sends them
+  // although asked not to: no counts.
+  if p.byte(0) == 254 and p.len() == 5 {
+    return Ok(0, 0, p.uint16_le(3))
+  }
+  let a = lenenc(p, 1)
+  let b = lenenc(p, a.next)
+  Ok(a.value, b.value, p.uint16_le(b.next))
+}
+
+// A packet: 3 bytes of length (little-endian), a sequence number, the
+// payload; payloads of 16 MB and more go in several.
+fn packet(seq: Int, payload: Bytes) -> Bytes {
+  var out = empty()
+  var at = 0
+  var s = seq
+  while true {
+    let n = if payload.len() - at >= 16777215 { 16777215 } else { payload.len() - at }
+    out = out + octets([n & 255, (n >> 8) & 255, (n >> 16) & 255, s & 255]) + payload.slice(at, at + n)
+    at += n
+    s += 1
+    if n < 16777215 {
+      break
+    }
+  }
+  out
+}
+
+// A length-encoded number: one byte under 251, or 0xFC, 0xFD, 0xFE and 2,
+// 3 or 8 bytes. Its value, and where what follows it starts.
+type Lenenc {
+  value: Int
+  next: Int
+}
+
+fn lenenc(p: Bytes, at: Int) -> Lenenc {
+  let b = p.byte(at)
+  if b < 251 {
+    return Lenenc(b, at + 1)
+  }
+  if b == 252 {
+    return Lenenc(p.uint16_le(at + 1), at + 3)
+  }
+  if b == 253 {
+    return Lenenc(p.byte(at + 1) | (p.byte(at + 2) << 8) | (p.byte(at + 3) << 16), at + 4)
+  }
+  Lenenc(p.int64_le(at + 1), at + 9)
+}
+
+fn lenenc_int(n: Int) -> Bytes {
+  if n < 251 {
+    return octets([n])
+  }
+  if n < 65536 {
+    return octets([252, n & 255, n >> 8])
+  }
+  if n < 16777216 {
+    return octets([253, n & 255, (n >> 8) & 255, n >> 16])
+  }
+  octets([254]) + int32le(n & 4294967295) + int32le(n >> 32)
+}
+
+fn lenenc_bytes(b: Bytes) -> Bytes {
+  lenenc_int(b.len()) + b
+}
+
+// A message written in one piece of memory.
+type Writer {
+  data: List[Byte] = []
+
+  var fn byte(self, b: Int) {
+    self.data.push(b)
+  }
+
+  var fn int32(self, n: Int) {
+    self.data.push(n & 255)
+    self.data.push((n >> 8) & 255)
+    self.data.push((n >> 16) & 255)
+    self.data.push((n >> 24) & 255)
+  }
+
+  // Text with its length before it (see `lenenc`).
+  var fn text(self, s: String) {
+    if s.len() < 251 {
+      self.data.push(s.len())
+    } else {
+      self.data.append(lenenc_int(s.len()))
+    }
+    self.data.append(s.to_bytes())
+  }
+
+  var fn bytes(self, b: Bytes) {
+    self.data.append(b)
+  }
+
+  fn done(self) -> Bytes {
+    self.data.to_bytes()
+  }
+
+  // Fills in the packet's head, which four bytes were left for: what was
+  // written is then packet 0, as `packet(0, ...)` gives, not copied again.
+  var fn seal(self) {
+    let n = self.data.len() - 4
+    self.data[0] = n & 255
+    self.data[1] = (n >> 8) & 255
+    self.data[2] = n >> 16
+  }
+}
+
+fn int32le(n: Int) -> Bytes {
+  octets([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
+}
+
+fn cstr(s: String) -> Bytes {
+  s.to_bytes() + octets([0])
+}
+
+// The text from `at` up to the next zero byte (or the end).
+fn cstring(p: Bytes, at: Int) -> String {
+  var end = at
+  while end < p.len() and p.byte(end) != 0 {
+    end += 1
+  }
+  p.slice(at, end).to_string() ?? ""
+}
+
+fn octets(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("mysql: a byte out of range")
+}
+
+fn empty() -> Bytes {
+  "".to_bytes()
+}

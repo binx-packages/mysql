@@ -1,0 +1,74 @@
+/*
+  Binary values written the way MySQL's text protocol writes them.
+*/
+
+// An unsigned 64-bit number past Int's range, from its two halves, as
+// text: long division by 10 on four 16-bit pieces.
+fn unsigned64(hi: Int, lo: Int) -> String {
+  var parts = [hi >> 16, hi & 65535, lo >> 16, lo & 65535]
+  var digits = ""
+  while parts[0] + parts[1] + parts[2] + parts[3] > 0 {
+    var rem = 0
+    for i in 0..4 {
+      let cur = rem * 65536 + parts[i]
+      parts[i] = cur / 10
+      rem = cur % 10
+    }
+    digits = "{rem}" + digits
+  }
+  digits
+}
+
+// A binary DATE, DATETIME or TIMESTAMP (0, 4, 7 or 11 bytes) as text,
+// with as many digits after the second as the column has (MySQL leaves a
+// zero fraction out of the binary form; the text form never does).
+fn date_text(p: Bytes, at: Int, n: Int, date_only: Bool, digits: Int) -> String {
+  if n == 0 {
+    return if date_only { "0000-00-00" } else { "0000-00-00 00:00:00" + fraction(0, digits, false) }
+  }
+  let day = "{four(p.uint16_le(at))}-{two(p.byte(at + 2))}-{two(p.byte(at + 3))}"
+  if date_only {
+    return day
+  }
+  var text = "{day} {two(if n >= 7 { p.byte(at + 4) } else { 0 })}:{two(if n >= 7 { p.byte(at + 5) } else { 0 })}:{two(if n >= 7 { p.byte(at + 6) } else { 0 })}"
+  text + fraction(if n == 11 { p.uint32_le(at + 7) } else { 0 }, digits, n == 11)
+}
+
+// A binary TIME (0, 8 or 12 bytes): hours past 24 and negative ones too.
+fn clock_text(p: Bytes, at: Int, n: Int, digits: Int) -> String {
+  if n == 0 {
+    return "00:00:00" + fraction(0, digits, false)
+  }
+  let hours = p.uint32_le(at + 1) * 24 + p.byte(at + 5)
+  var text = "{if p.byte(at) == 1 { "-" } else { "" }}{two(hours)}:{two(p.byte(at + 6))}:{two(p.byte(at + 7))}"
+  text + fraction(if n == 12 { p.uint32_le(at + 8) } else { 0 }, digits, n == 12)
+}
+
+// The fraction of a second: the column's digits (1 to 6); for a column
+// that doesn't say (MariaDB's expressions), all six when there is one.
+private fn fraction(micro: Int, digits: Int, sent: Bool) -> String {
+  if digits >= 1 and digits <= 6 {
+    return "." + six(micro).slice(0, digits)
+  }
+  if sent { ".{six(micro)}" } else { "" }
+}
+
+private fn two(n: Int) -> String {
+  if n < 10 { "0{n}" } else { "{n}" }
+}
+
+private fn four(n: Int) -> String {
+  var s = "{n}"
+  while s.len() < 4 {
+    s = "0" + s
+  }
+  s
+}
+
+private fn six(n: Int) -> String {
+  var s = "{n}"
+  while s.len() < 6 {
+    s = "0" + s
+  }
+  s
+}

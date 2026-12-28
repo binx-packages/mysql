@@ -1,0 +1,196 @@
+/*
+  Many rows as the server sent them, for the code that fills a type of
+  yours.
+*/
+
+import json
+import math
+import time
+import connection.wire.{lenenc}
+import rows.columns.{Columns, type_name}
+import rows.texts.{clock_text, date_text, unsigned64}
+import rows.times.{moment, moment_at}
+
+/*
+  Many rows in the form the server sent them, for the code that fills a type
+  of yours (`let users: List[User] = db.query(...)`): nothing is made for a
+  row, or for a value that isn't read. A value is read by its spot (where it
+  is) and its column.
+*/
+type Block {
+  cols: Columns
+
+  // What came from the server, and where each value starts in it, one row
+  // after the other: -1 for NULL.
+  data: Bytes
+  at: List[Int]
+
+  // How many rows.
+  fn size(self) -> Int {
+    self.cols.count == 0 ? 0 : self.at.len() / self.cols.count
+  }
+
+  // Where the column `name` is; -1 when there is none.
+  fn place(self, name: String) -> Int {
+    self.cols.place(name)
+  }
+
+  // Where a value is; -1 when it's empty (NULL).
+  @inline
+  fn spot(self, row: Int, column: Int) -> Int {
+    self.at[row * self.cols.count + column]
+  }
+
+  // How every value of a column can be read: 1 with int_now, 4 with
+  // float_now; 0 for no such way (a BIGINT UNSIGNED can be too large).
+  fn direct(self, column: Int) -> Int {
+    let t = self.cols.kind(column)
+    if t == 4 or t == 5 {
+      return 4
+    }
+    whole(t) and (t != 8 or not self.cols.unsigned(column)) ? 1 : 0
+  }
+
+  fn int_now(self, spot: Int, column: Int) -> Int {
+    let t = self.cols.kind(column)
+    if t == 8 {
+      return self.data.int64_le(spot)
+    }
+
+    let unsigned = self.cols.unsigned(column)
+    if t == 1 {
+      let v = self.data.byte(spot)
+      return unsigned or v < 128 ? v : v - 256
+    }
+    if t == 2 or t == 13 {
+      return unsigned ? self.data.uint16_le(spot) : self.data.int16_le(spot)
+    }
+    unsigned ? self.data.uint32_le(spot) : self.data.int32_le(spot)
+  }
+
+  fn bool_now(self, spot: Int, column: Int) -> Bool {
+    self.int_now(spot, column) == 1
+  }
+
+  fn float_now(self, spot: Int, column: Int) -> Float {
+    if self.cols.kind(column) == 5 {
+      return math.float_from_bits(self.data.int64_le(spot))
+    }
+    math.float32_from_bits(self.data.uint32_le(spot))
+  }
+
+  // A value as the text protocol writes it (a BLOB as its bytes); none for
+  // NULL.
+  fn raw(self, row: Int, column: Int) -> Bytes? {
+    let p = self.spot(row, column)
+    p < 0 ? none : self.text(p, column)
+  }
+
+  private fn text(self, spot: Int, column: Int) -> Bytes {
+    let p = self.data
+    let t = self.cols.kind(column)
+
+    if t == 8 and self.cols.unsigned(column) and p.int64_le(spot) < 0 {
+      return unsigned64(p.uint32_le(spot + 4), p.uint32_le(spot)).to_bytes()
+    }
+    if whole(t) {
+      return "{self.int_now(spot, column)}".to_bytes()
+    }
+    if t == 4 or t == 5 {
+      return "{self.float_now(spot, column)}".to_bytes()
+    }
+    if t == 7 or t == 10 or t == 12 {
+      return date_text(p, spot + 1, p.byte(spot), t == 10, self.cols.decimals(column)).to_bytes()
+    }
+    if t == 11 {
+      return clock_text(p, spot + 1, p.byte(spot), self.cols.decimals(column)).to_bytes()
+    }
+
+    // DECIMAL, strings, BLOBs, JSON, BIT, ENUM, SET: length-prefixed.
+    let len = lenenc(p, spot)
+    p.slice(len.next, len.next + len.value)
+  }
+
+  // The value of a spot as each type: none when it isn't one.
+  fn string_at(self, spot: Int, column: Int) -> String? {
+    // Most often: a text column (their types are the ones from 245 on: JSON,
+    // DECIMAL, ENUM, TEXT, VARCHAR, CHAR...), under 251 bytes.
+    let size = self.data.byte(spot)
+    if size < 251 and self.cols.kind(column) >= 245 {
+      return self.data.slice(spot + 1, spot + 1 + size).to_string()
+    }
+    self.text(spot, column).to_string()
+  }
+
+  fn int_at(self, spot: Int, column: Int) -> Int? {
+    (self.string_at(spot, column) ?? "").to_int()
+  }
+
+  fn float_at(self, spot: Int, column: Int) -> Float? {
+    (self.string_at(spot, column) ?? "").to_float()
+  }
+
+  fn decimal_at(self, spot: Int, column: Int) -> Decimal? {
+    (self.string_at(spot, column) ?? "").to_decimal()
+  }
+
+  fn bool_at(self, spot: Int, column: Int) -> Bool? {
+    // BIT(1) comes as one byte, 0 or 1; a BOOLEAN as a TINYINT, 0 or 1.
+    let t = self.cols.kind(column)
+    if t == 1 {
+      let b = self.data.byte(spot)
+      return b < 2 ? b == 1 : none
+    }
+
+    let v = self.text(spot, column)
+    if v.len() != 1 {
+      return none
+    }
+    let b = v.byte(0)
+    if t == 16 {
+      return b != 0
+    }
+    b == 48 or b == 49 ? b == 49 : none
+  }
+
+  fn bytes_at(self, spot: Int, column: Int) -> Bytes? {
+    self.text(spot, column)
+  }
+
+  fn time_at(self, spot: Int, column: Int) -> time.Time? {
+    let t = self.cols.kind(column)
+    if t == 7 or t == 10 or t == 12 {
+      return moment_at(self.data, spot + 1, self.data.byte(spot))
+    }
+    moment(self.string_at(spot, column) ?? "")
+  }
+
+  // JSON text, for a list, a Map or a type of yours: a JSON column as it is.
+  fn json_at(self, spot: Int, column: Int) -> String? {
+    self.string_at(spot, column)
+  }
+
+  // Why a value can't fill `field`. It doesn't say what the value is:
+  // messages end up in logs, and it could be a password.
+  fn refused(self, spot: Int, column: Int, field: String, want: String) -> ! {
+    let name = json.encode(self.cols.name(column))
+    if spot < 0 {
+      return Failed("mysql: column {name} is empty (NULL) in a row, and {field} must have a value")
+    }
+    return Failed("mysql: column {name} holds {type_name(self.cols, column)} that can't be read as {want}, for {field}")
+  }
+
+  fn missing(self, name: String, field: String) -> ! {
+    return Failed("mysql: the query gives no column \"{name}\", which {field} needs (it gives {self.cols.names().join(", ")})")
+  }
+
+  // The names of the columns, in order.
+  fn columns_of(self) -> List[String] {
+    self.cols.names()
+  }
+}
+
+// TINYINT, SMALLINT, YEAR, INT, MEDIUMINT, BIGINT.
+private fn whole(kind: Int) -> Bool {
+  kind == 3 or kind == 8 or kind == 1 or kind == 2 or kind == 9 or kind == 13
+}

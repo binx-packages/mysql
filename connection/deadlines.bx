@@ -1,0 +1,17 @@
+/*
+  Time limits as moments: when an answer is late, and what is left.
+*/
+
+import time
+
+// The moment `ms` milliseconds from now, or 0 (no limit) for 0.
+fn after(ms: Int) -> Int {
+  if ms > 0 { time.now_ms() + ms } else { 0 }
+}
+
+// How many ms are left until `deadline`: at least one, so a deadline just
+// passed still gets its error.
+fn left_until(deadline: Int) -> Int {
+  let left = deadline - time.now_ms()
+  if left > 1 { left } else { 1 }
+}

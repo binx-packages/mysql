@@ -1,0 +1,100 @@
+/*
+  The way to a server: plain TCP, TLS, or a pool's process. Sending, and
+  reading what comes by a deadline.
+*/
+
+import net
+import tls
+import connection.deadlines.{left_until}
+import pool.pooling.{Ask}
+
+// How a connection reaches the server: plain TCP, TLS, or through a pool
+// (a process that lends real connections: see `pool`).
+enum Link {
+  Plain(c: net.Conn)
+  Secure(c: tls.Conn)
+  Pooled(box: Channel[Ask])
+
+  // Sends `data` by `deadline` (a time.now_ms() moment; 0 for none), or
+  // fails: the connection is broken, or the server stopped reading.
+  fn send(self, data: Bytes, deadline: Int) -> ! {
+    let sent = self.write(data, deadline) catch late {
+      // Half a packet may have gone: nothing can follow it.
+      self.shut()
+      return Unavailable("mysql: the server didn't take the statement in time: this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+    }
+    if not sent {
+      return Unavailable("mysql: the connection is closed", {"broken": "yes"})
+    }
+  }
+
+  private fn write(self, data: Bytes, deadline: Int) -> Bool! {
+    var sent = false
+    match self {
+      Plain(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Secure(c) -> sent = if deadline > 0 { c.write_bytes_within(data, left_until(deadline)) } else { c.write_bytes(data) }
+      Pooled(_) -> {}
+    }
+    sent
+  }
+
+  // Whether nothing came since the last answer. On a connection that rests,
+  // anything is bad news: its end, or the server saying why it ends it.
+  fn quiet(self) -> Bool {
+    match self {
+      Plain(c) -> {
+        let _ = c.read_bytes_within(0) catch nothing { return true }
+      }
+      Secure(c) -> {
+        let _ = c.read_bytes_within(0) catch nothing { return true }
+      }
+      Pooled(_) -> {}
+    }
+    false
+  }
+
+  // This process has the connection from now on. false if it's closed.
+  fn keep(self) -> Bool {
+    match self {
+      Plain(c) -> c.keep()
+      Secure(c) -> c.keep()
+      Pooled(_) -> false
+    }
+  }
+
+  fn shut(self) {
+    match self {
+      Plain(c) -> c.close()
+      Secure(c) -> c.close()
+      Pooled(_) -> {}
+    }
+  }
+
+  // The next bytes from the server: none when it closed the connection.
+  // Unavailable once `deadline` (a time.now_ms() moment; 0 for none)
+  // passed.
+  fn recv(self, deadline: Int) -> Bytes?! {
+    var got: Bytes? = none
+
+    if deadline > 0 {
+      let left = left_until(deadline)
+      match self {
+        Plain(c) -> got = c.read_bytes_within(left) catch late { return timed_out() }
+        Secure(c) -> got = c.read_bytes_within(left) catch late { return timed_out() }
+        Pooled(_) -> {}
+      }
+      return got
+    }
+
+    match self {
+      Plain(c) -> got = c.read_bytes()
+      Secure(c) -> got = c.read_bytes()
+      Pooled(_) -> {}
+    }
+    got
+  }
+}
+
+private fn timed_out() -> Bytes?! {
+  Unavailable("mysql: no answer in time: the statement was stopped, and this connection can't be used again", {"timeout": "yes", "broken": "yes"})
+}

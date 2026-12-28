@@ -1,0 +1,19 @@
+/*
+  Names and settings written for SQL, quoted.
+*/
+
+// Text quoted for MySQL, for the settings sent when connecting: ' and \
+// doubled, so a setting can only ever be a value.
+@trusted(sql)
+fn quoted(text: String) -> String {
+  "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
+}
+
+/*
+  A name (a savepoint, a table) quoted for MySQL: `name`, with ` doubled.
+  For names that come from outside the program; values never go in SQL.
+*/
+@trusted(sql)
+fn identifier(name: String) -> String {
+  "`" + name.replace("`", "``") + "`"
+}

@@ -1,0 +1,44 @@
+/*
+  Stopping a statement that runs, from another connection.
+*/
+
+import connection.connections.{Conn}
+
+extend Conn {
+  /*
+    Stops the statement this connection is running (KILL QUERY, from a
+    connection of its own): that statement fails with Failed (error 1317,
+    "query execution was interrupted"), and the connection stays usable.
+    Call it from another process; a pool's connection: on `db.acquire()`.
+  */
+  fn cancel(self) -> ! {
+    match self.link {
+      Pooled(_) -> return Invalid("mysql: a pool runs statements on many connections: cancel one taken with db.acquire()")
+      _ -> {}
+    }
+    kill_query(self)
+  }
+}
+
+private fn kill_query(conn: Conn) -> ! {
+  var cfg = conn.cfg
+  cfg.timeout = 5000
+  let other = cfg.open_one()?
+  other.run("kill query {conn.id}") catch e {
+    other.close()
+    return e
+  }
+  other.close()
+}
+
+// After a late answer: stops the statement on the server, then lets the
+// connection go (its answer must never be read as the next one's).
+fn give_up(conn: Conn, e: Error) {
+  match e.fields["timeout"] {
+    some(_) -> {
+      kill_query(conn) catch ignored {}
+      conn.link.shut()
+    }
+    none -> {}
+  }
+}

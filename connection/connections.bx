@@ -1,0 +1,202 @@
+/*
+  An open connection (or a pool, which is one too): `connect`, and the ways
+  to run SQL: query, one, exec, insert and run. The rest of what a
+  connection does is in the files imported here, one per topic: importing
+  them makes their functions a part of every Conn.
+*/
+
+import time
+import connection.addresses.{parse_url}
+import connection.deadlines.{after}
+import connection.links.{Link}
+import connection.settings.{Config}
+import connection.tracing.{Tracer}
+import connection.wire.{octets, packet}
+import connection.{cancelling}
+import pool.lending.{borrow_for, give_back, give_back_after, give_back_as}
+import pool.pooling.{Ask}
+import queries.answers.{command, only}
+import queries.kept.{Kept}
+import queries.{asking, statements, transactions}
+import rows.blocks.{Block}
+import rows.rows.{Row}
+
+// An open connection to a database.
+type Conn {
+  link: Link
+  cfg: Config
+
+  // The server's number for this connection (what KILL QUERY names), and
+  // its version ("8.4.3", "11.4.4-MariaDB").
+  id: Int
+  version: String
+
+  // Lent by a pool: its number there, and the pool's mailbox to give it
+  // back to. -1 and none for a connection of its own.
+  lent: Int
+  home: Channel[Ask]?
+
+  // It was resting in the pool, and may have died there: see `borrow`.
+  rested: Bool
+
+  // Who hears about each statement (see `traced`): none for nobody.
+  tracer: Tracer?
+
+  // The statements the server keeps for it, in groups. Each group is one
+  // message in a channel, which every copy of the connection takes, reads
+  // and puts back.
+  kept: List[Channel[Kept]]
+
+  // The server's version, as it says it: "8.4.3", "11.4.4-MariaDB".
+  fn server_version(self) -> String {
+    self.version
+  }
+
+  // True on MariaDB, false on MySQL.
+  fn is_mariadb(self) -> Bool {
+    self.version.contains("MariaDB")
+  }
+
+  // A copy of the connection that waits at most `ms` milliseconds for each
+  // answer (0: as long as it takes). Past it, the statement is stopped on
+  // the server (KILL QUERY) and the call fails with Unavailable.
+  fn with_timeout(self, ms: Int) -> Conn {
+    var c = self
+    c.cfg.timeout = if ms > 0 { ms } else { 0 }
+    c
+  }
+
+  // Closes the connection, telling the server. Closing a pool closes every
+  // connection it holds; closing a connection borrowed from a pool gives it
+  // back instead (see `acquire`).
+  fn close(self) {
+    match self.home {
+      some(box) -> {
+        give_back(self, box)
+        return
+      }
+      none -> {}
+    }
+
+    match self.link {
+      Pooled(box) -> box.send(pooling.Shut)
+      _ -> {
+        // COM_QUIT, so the server doesn't count an aborted connection.
+        self.link.send(packet(0, octets([1])), after(self.cfg.timeout)) catch gone {}
+        self.link.shut()
+      }
+    }
+  }
+
+  // Runs one statement with its values (each `?`; none is NULL) and gives
+  // its rows.
+  @sql(sql)
+  @values(params, mysql)
+  @fills(blocks)
+  fn query(self, sql: String, params: List[String?]) -> List[Row]! {
+    self.execute(sql, params)?.rows()
+  }
+
+  // Runs one statement and gives its only row: NotFound when it gives none,
+  // Conflict when it gives more than one.
+  @sql(sql)
+  @values(params, mysql)
+  @fills(one_block)
+  fn one(self, sql: String, params: List[String?]) -> Row! {
+    only(self.execute(sql, params)?)?.rows()[0]
+  }
+
+  // The rows of `query` and of `one` as the server sent them, for the code
+  // that fills a type of yours (`let users: List[User] = db.query(...)`).
+  @sql(sql)
+  fn blocks(self, sql: String, params: List[String?]) -> List[Block]! {
+    self.execute(sql, params)?.blocks
+  }
+
+  @sql(sql)
+  fn one_block(self, sql: String, params: List[String?]) -> List[Block]! {
+    only(self.execute(sql, params)?)?.blocks
+  }
+
+  // Runs one statement with its values and gives how many rows it changed
+  // (inserted, updated or deleted).
+  @sql(sql)
+  @values(params, mysql)
+  fn exec(self, sql: String, params: List[String?]) -> Int! {
+    self.execute(sql, params)?.affected
+  }
+
+  // Runs an INSERT and gives the AUTO_INCREMENT id it made (the first one,
+  // for several rows; 0 for a table without one).
+  @sql(sql)
+  @values(params, mysql)
+  fn insert(self, sql: String, params: List[String?]) -> Int! {
+    self.execute(sql, params)?.insert_id
+  }
+
+  /*
+    Runs SQL without values: one statement or several, separated by `;`
+    (migrations, settings), and gives how many rows the last one changed.
+    Never put values in this SQL: use query or exec, which send them apart.
+  */
+  @sql(sql)
+  fn run(self, sql: String) -> Int! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let out = c.run_whole(sql) catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back_as(c, box, out.status)
+        return out.affected
+      }
+      _ -> {}
+    }
+    self.run_whole(sql)?.affected
+  }
+
+  // Asks the server whether it's there.
+  fn ping(self) -> ! {
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        c.ping() catch e {
+          give_back_after(c, box, e)
+          return e
+        }
+        give_back(c, box)
+        return
+      }
+      _ -> {}
+    }
+    command(self, octets([14]))?
+  }
+}
+
+/*
+  Connects to the database at `url`:
+
+    mysql://user:password@host:port/database?ssl_mode=require&connect_timeout=5
+
+  and logs in with whatever method the server asks for:
+  caching_sha2_password (MySQL 8's default), mysql_native_password
+  (MariaDB's and older MySQL's), sha256_password, and
+  mysql_clear_password over TLS only.
+*/
+fn connect(url: String) -> Conn! {
+  parse_url(url)?.open()
+}
+
+// ================================================================ values
+
+// Parameters travel as text, the way MySQL reads them. This one is in
+// Conn's own file because the compiler looks for it there: `where day =
+// {day}` in a query becomes a call to it.
+
+// A moment as MySQL reads it, in UTC as the connection is. A fraction of a
+// second only when there is one: MySQL rounds it to what the column keeps.
+fn time_text(t: time.Time) -> String {
+  let u = t.utc()
+  u.format(u.nanosecond() == 0 ? "YYYY-MM-DD HH:mm:ss" : "YYYY-MM-DD HH:mm:ss.SSSSSS")
+}

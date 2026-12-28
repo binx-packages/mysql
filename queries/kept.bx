@@ -1,0 +1,98 @@
+/*
+  The statements the server keeps for a connection, so the ones that
+  repeat aren't read and planned again.
+*/
+
+import gzip
+import connection.wire.{Writer}
+import queries.answers.{Known}
+import rows.columns.{Columns}
+
+// A statement of a connection: its number on the server (0 when it was seen
+// once, and isn't kept), and how many values it takes.
+type Plan {
+  sql: String
+  id: Int = 0
+  params: Int = 0
+  known: Known = Known("".to_bytes(), Columns(0, "".to_bytes()))
+}
+
+// A group of them. They're in groups because taking one out and putting it
+// back copies the whole group: a query copies a few, not all of them.
+type Kept {
+  plans: List[Plan] = []
+
+  // Numbers to close, with the next message to the server.
+  closing: List[Int] = []
+
+  fn find(self, sql: String) -> Int {
+    var at = self.plans.len() - 1
+    while at >= 0 and self.plans[at].sql != sql {
+      at -= 1
+    }
+    at
+  }
+
+  // Remembers one more. When there are `most`, the oldest that was seen only
+  // once goes, or the oldest: statements that never repeat don't push out
+  // the ones that do.
+  var fn add(self, sql: String, most: Int) {
+    if self.plans.len() >= most {
+      var out = 0
+      for i in 0..self.plans.len() {
+        if self.plans[i].id == 0 {
+          out = i
+          break
+        }
+      }
+      if self.plans[out].id != 0 {
+        self.closing.push(self.plans[out].id)
+      }
+      self.plans.remove_at(out)
+    }
+    self.plans.push(Plan(sql))
+  }
+}
+
+// Room for `most` statements: up to 32 groups.
+fn nothing_kept(most: Int) -> List[Channel[Kept]] {
+  var groups: List[Channel[Kept]] = []
+  for _ in 0..(most < 32 ? most : 32) {
+    let box: Channel[Kept] = channel(1)
+    box.send(Kept())
+    groups.push(box)
+  }
+  groups
+}
+
+// The group a statement is in.
+fn group_for(groups: List[Channel[Kept]], sql: String) -> Channel[Kept] {
+  groups[gzip.crc32c(sql.to_bytes(), 0) % groups.len()]
+}
+
+// Puts what a run found out about a statement in its group. (Not when
+// another process has the group right now: the next run finds out.)
+fn learned(group: Channel[Kept], plan: Plan) {
+  match group.receive_within(0).value() {
+    none -> {}
+    some(k) -> {
+      var kept = k
+      let at = kept.find(plan.sql)
+      if at >= 0 {
+        kept.plans[at] = plan
+      }
+      group.send(kept)
+    }
+  }
+}
+
+// COM_STMT_CLOSE for each: it has no answer.
+fn closed(ids: List[Int]) -> Bytes {
+  var out = Writer()
+  for id in ids {
+    out.int32(5)
+    out.byte(25)
+    out.int32(id)
+  }
+  out.done()
+}

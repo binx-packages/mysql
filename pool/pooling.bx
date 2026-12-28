@@ -1,0 +1,217 @@
+/*
+  A pool: one process lending connections to many.
+*/
+
+import process
+import connection.addresses.{parse_url}
+import connection.connections.{Conn}
+import connection.settings.{Config}
+import connection.{links}
+
+/*
+  A connection that many processes share: each call borrows one of up to
+  `size` real connections, and gives it back when done.
+
+    let db = mysql.pool("mysql://app:secret@localhost/shop", 10)?
+    spawn handle(db, request)    // each process uses db as usual
+
+  A connection that comes back broken is closed and replaced; one left
+  inside a transaction is rolled back; one held by a process that crashes
+  is closed. The first connection opens at once, so a wrong address or
+  password fails here.
+*/
+fn pool(url: String, size: Int) -> Conn! {
+  if size < 1 {
+    return Invalid("mysql: a pool needs at least 1 connection, got {size}")
+  }
+
+  let cfg = parse_url(url)?
+  let first = cfg.open()?
+
+  let box: Channel[Ask] = channel()
+  spawn keep(box, cfg, size, first)
+
+  Conn(links.Pooled(box), cfg, 0, first.version, -1, none, false, none, [])
+}
+
+// What the pool's process is asked.
+enum Ask {
+  // A process wants a connection: send it to `reply`. `who` is watched, so
+  // a connection it never gives back (it crashed) is closed.
+  Take(reply: Channel[Conn!], who: Process)
+
+  // Connection `id` comes back; `healthy` when it can be lent again.
+  Give(id: Int, healthy: Bool)
+
+  // The process that had connection `id` ended without giving it back.
+  Lost(id: Int)
+
+  // Close everything.
+  Shut
+}
+
+// A process waiting for a connection.
+type Waiter {
+  reply: Channel[Conn!]
+  who: Process
+}
+
+// The pool's process: owns every connection, and lends them one at a time.
+// Idle connections and waiting processes are kept in Maps, which keep the
+// order things were added in: the first key is the oldest.
+private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
+  // Opened by whoever asked for the pool: the pool's from now on.
+  let _ = first.link.keep()
+  var idle: Map[Int, Conn] = {0: first}
+  var lent: Map[Int, Conn] = {}
+  var guards: Map[Int, Process] = {}
+  var waiting: Map[Int, Waiter] = {}
+  var count = 1
+  var serial = 0
+  var closed = false
+
+  for ask in box {
+    match ask {
+      Take(reply, who) -> {
+        if closed {
+          reply.send(Unavailable("mysql: the pool is closed"))
+        } else {
+          serial += 1
+          waiting[serial] = Waiter(reply, who)
+        }
+      }
+
+      Give(id, healthy) -> {
+        // Back in time: its guard isn't needed.
+        match guards[id] {
+          some(g) -> g.stop()
+          none -> {}
+        }
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            // The pool's again: stopping the process that had it doesn't
+            // close it. (Not if that happened already: then it's gone.)
+            if healthy and not closed and c.link.keep() {
+              idle[id] = c
+            } else {
+              c.link.shut()
+              count -= 1
+            }
+          }
+          none -> {}
+        }
+      }
+
+      Lost(id) -> {
+        // Its process ended holding it, in the middle of who knows what:
+        // close it, and the server rolls back whatever was open.
+        guards.remove(id)
+
+        match lent[id] {
+          some(c) -> {
+            lent.remove(id)
+            c.link.shut()
+            count -= 1
+          }
+          none -> {}
+        }
+      }
+
+      Shut -> {
+        // Idle connections close now; lent ones when they come back.
+        closed = true
+
+        for c in idle.values() {
+          c.close()
+        }
+        idle = {}
+
+        for w in waiting.values() {
+          w.reply.send(Unavailable("mysql: the pool is closed"))
+        }
+        waiting = {}
+      }
+    }
+
+    // Serve whoever waits, oldest first, while a connection is idle or
+    // there's room to open one.
+    for wid in waiting.keys() {
+      let w = waiting[wid] ?? Waiter(channel(), process.current())
+
+      if w.who.ended() {
+        // It ended while waiting: it needs nothing.
+        waiting.remove(wid)
+        continue
+      }
+
+      var conn: Conn? = none
+
+      let rested = idle.len() > 0
+      if rested {
+        let oldest = idle.keys()[0]
+        conn = idle[oldest]
+        idle.remove(oldest)
+
+      } else if count < size {
+        match cfg.open() {
+          ok(c) -> {
+            conn = c
+            count += 1
+          }
+          err(e) -> {
+            waiting.remove(wid)
+            w.reply.send(e)
+            continue
+          }
+        }
+      }
+
+      match conn {
+        none -> break
+        some(c) -> {
+          waiting.remove(wid)
+          serial += 1
+
+          var lend = c
+          lend.lent = serial
+          lend.home = box
+          lend.rested = rested
+
+          lent[serial] = c
+          guards[serial] = spawn guard(w.who, serial, box)
+          w.reply.send(lend)
+        }
+      }
+    }
+  }
+}
+
+// Waits for the borrowing process to end, and tells the pool if it ended
+// still holding the connection. (When the connection comes back first, the
+// pool stops this guard.)
+private fn guard(who: Process, id: Int, box: Channel[Ask]) {
+  let _ = who.wait()
+  box.send(Lost(id))
+}
+
+/*
+  Asks the pool for a connection, and waits for it. One that died while it
+  rested (the server restarted, or closes connections nobody uses) goes back
+  to be closed, and the pool gives another: the query that comes never knows.
+*/
+fn borrow(box: Channel[Ask]) -> Conn! {
+  while true {
+    let reply: Channel[Conn!] = channel()
+    box.send(Take(reply, process.current()))
+
+    // The pool always answers (it never closes its mailbox).
+    let c: Conn = reply.receive() ?? Unavailable("mysql: the pool is closed")
+    if not c.rested or c.link.quiet() {
+      return c
+    }
+    box.send(Give(c.lent, false))
+  }
+}

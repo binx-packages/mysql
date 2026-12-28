@@ -5,6 +5,7 @@ import mysql
 import net
 import process
 import time
+import connection.{tracing}
 
 fn url() -> String {
   "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
@@ -168,13 +169,13 @@ fn test_a_slow_statement_is_stopped() -> ! {
   let c = mysql.connect(url()).with_timeout(300)
   let t0 = time.now_ms()
   let e = failure(c.query("select sleep(5)", []))
-  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert_eq(tracing.kind_text(e.kind), "Unavailable")
   assert_eq(e.fields["timeout"] ?? "", "yes")
   assert(time.now_ms() - t0 < 3000, "took {time.now_ms() - t0} ms")
 
   // The same from the address; 0 waits as long as it takes.
   let limited = mysql.connect(url() + "&timeout=300")
-  assert_eq(mysql.kind_text(failure(limited.query("select sleep(5)", [])).kind), "Unavailable")
+  assert_eq(tracing.kind_text(failure(limited.query("select sleep(5)", [])).kind), "Unavailable")
   let patient = mysql.connect(url() + "&timeout=300").with_timeout(0)
   assert_eq(patient.one("select sleep(0.5) as s", []).int("s") ?? -1, 0)
   patient.close()
@@ -223,7 +224,7 @@ fn test_a_primary_and_a_replica() -> ! {
   // The other way to write servers: IPv6 in brackets, default ports.
   match mysql.connect("mysql://u@[::1]:26398/shop?connect_timeout=1") {
     ok(_) -> panic("connected")
-    err(e) -> assert_eq(mysql.kind_text(e.kind), "Unavailable")
+    err(e) -> assert_eq(tracing.kind_text(e.kind), "Unavailable")
   }
 }
 
@@ -525,7 +526,7 @@ fn test_a_connection_killed_at_work() -> ! {
   let id = who(db)
   spawn kill_soon(id)
   let e = failure(db.query("select sleep(20)", []))
-  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert_eq(tracing.kind_text(e.kind), "Unavailable")
   assert(who(db) != id, "a connection that was killed")
   db.close()
 }

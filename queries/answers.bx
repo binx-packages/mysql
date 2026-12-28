@@ -1,0 +1,211 @@
+/*
+  What the server answers to a statement: its rows, how many it changed,
+  or its error.
+*/
+
+import connection.cancelling.{give_up}
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.server_errors.{server_error}
+import connection.wire.{Read, empty, lenenc, more, ok_packet, packet, read_packet}
+import rows.blocks.{Block}
+import rows.columns.{Columns, columns_of, no_columns}
+import rows.rows.{Row}
+import rows.spots.{BROKEN, HUGE, OVER, Rows}
+
+// What a statement gave: its first result's rows, and what it changed.
+type Outcome {
+  blocks: List[Block]
+  affected: Int
+  insert_id: Int
+  status: Int
+
+  // The first result's columns.
+  known: Known
+
+  fn count(self) -> Int {
+    var n = 0
+    for b in self.blocks {
+      n += b.size()
+    }
+    n
+  }
+
+  fn rows(self) -> List[Row] {
+    let cols = self.known.cols
+    let names = cols.names()
+    var index: Map[String, Int] = {}
+    for i in 0..names.len() {
+      index[names[i]] = i
+    }
+
+    var out: List[Row] = []
+    for b in self.blocks {
+      for r in 0..b.size() {
+        var values: List[Bytes?] = []
+        for i in 0..names.len() {
+          values.push(b.raw(r, i))
+        }
+        out.push(Row(names, index, cols, values))
+      }
+    }
+    out
+  }
+}
+
+// An outcome with one row: anything else is a failure.
+fn only(out: Outcome) -> Outcome! {
+  let n = out.count()
+  if n == 0 {
+    return NotFound("mysql: the query gave no row")
+  }
+  if n > 1 {
+    return Conflict("mysql: the query gave {n} rows, and one was expected")
+  }
+  out
+}
+
+// The columns of a result, and the packets that described them: when the
+// same bytes come again, they aren't read again.
+type Known {
+  defs: Bytes
+  cols: Columns
+}
+
+fn no_known() -> Known {
+  Known(empty(), no_columns())
+}
+
+// Sends one command and reads its whole answer, for what it changed.
+fn command(conn: Conn, body: Bytes) -> Outcome! {
+  conn.link.send(packet(0, body), after(conn.cfg.timeout))?
+  answer(conn, false, no_known())
+}
+
+/*
+  Reads the answer to a command: result sets, then OK, or an error. Gives the
+  rows of the first result, and what the last one changed.
+
+  `rows`: it's a prepared statement's, whose rows are read. (Text rows are
+  only passed over: `run` gives none.) `known`: its columns as they were the
+  last time.
+*/
+fn answer(conn: Conn, rows: Bool, known: Known) -> Outcome! {
+  let deadline = after(conn.cfg.timeout)
+  var buf = empty()
+  var at = 0
+  var out = Outcome([], 0, 0, 0, known)
+  var taken = false
+
+  while true {
+    let first = read_from(conn, buf, at, deadline)?
+    buf = first.buf
+    at = first.at
+    let p = first.payload
+
+    if p.byte(0) == 255 {
+      return server_error(p)
+    }
+
+    if p.byte(0) == 0 {
+      let ok = ok_packet(p)
+      out.affected = ok.affected
+      out.insert_id = ok.insert_id
+      out.status = ok.status
+    } else {
+      // A result set: its columns, then rows until an OK (0xFE).
+      let count = lenenc(p, 0).value
+      var cols = no_columns()
+
+      let same = out.known.defs
+      if not taken and same.len() > 0 and buf.len() - at >= same.len() and out.known.cols.count == count and buf.slice(at, at + same.len()) == same {
+        cols = out.known.cols
+        at += same.len()
+      } else {
+        let start = at
+        let whole = buf
+        var defs: List[Bytes] = []
+        for _ in 0..count {
+          let c = read_from(conn, buf, at, deadline)?
+          buf = c.buf
+          at = c.at
+          defs.push(c.payload)
+        }
+        cols = columns_of(defs)
+        if not taken {
+          // To know them the next time, when they came in one piece.
+          out.known = Known(if buf == whole { buf.slice(start, at) } else { empty() }, cols)
+        }
+      }
+
+      let wanted = rows and not taken ? cols : no_columns()
+      while true {
+        var got = Rows()
+        got.read(buf, at, wanted)
+        at = got.next
+        if got.at.len() > 0 {
+          out.blocks.push(Block(wanted, buf, got.at))
+        }
+
+        if got.stop == HUGE {
+          // A row of 16 MB or more, in several packets.
+          let big = read_from(conn, buf, at, deadline)?
+          buf = big.buf
+          at = big.at
+          var one = Rows()
+          one.values(big.payload, 0, big.payload.len(), wanted)
+          if one.stop == BROKEN {
+            return malformed()
+          }
+          if one.at.len() > 0 {
+            out.blocks.push(Block(wanted, big.payload, one.at))
+          }
+        } else if got.stop == OVER {
+          break
+        } else if got.stop == BROKEN {
+          return malformed()
+        } else {
+          buf = more_from(conn, buf, at, deadline)?
+          at = 0
+        }
+      }
+
+      let end = read_from(conn, buf, at, deadline)?
+      buf = end.buf
+      at = end.at
+      if end.payload.byte(0) == 255 {
+        return server_error(end.payload)
+      }
+      out.status = ok_packet(end.payload).status
+      taken = true
+    }
+
+    // More results follow (several statements, a procedure): the first
+    // one's rows are the answer (a procedure's CALL ends with an OK).
+    if out.status & 8 == 0 {
+      break
+    }
+  }
+
+  out
+}
+
+private fn malformed() -> Outcome! {
+  Unavailable("mysql: the server sent a malformed row", {"broken": "yes"})
+}
+
+// The next whole packet, from position `at` of the bytes in `buf`.
+fn read_from(conn: Conn, buf: Bytes, at: Int, deadline: Int) -> Read! {
+  read_packet(conn.link, buf, at, deadline) catch e {
+    give_up(conn, e)
+    return e
+  }
+}
+
+// What's left of `buf` from `at`, and the next bytes from the server.
+private fn more_from(conn: Conn, buf: Bytes, at: Int, deadline: Int) -> Bytes! {
+  more(conn.link, buf, at, deadline) catch e {
+    give_up(conn, e)
+    return e
+  }
+}

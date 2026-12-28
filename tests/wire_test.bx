@@ -6,6 +6,7 @@ import crypto
 import mysql
 import net
 import time
+import connection.{tracing}
 
 // ------------------------------------------------------------ the pretend server's tools
 
@@ -214,7 +215,7 @@ fn test_a_wrong_password_is_unauthorized() -> ! {
   let l = listen(23302)
   spawn native_server(l)
   let e = failure(mysql.connect("mysql://ana:wrong@127.0.0.1:23302/shop?ssl_mode=disable"))
-  assert_eq(mysql.kind_text(e.kind), "Unauthorized")
+  assert_eq(tracing.kind_text(e.kind), "Unauthorized")
   assert_eq(e.message, "mysql: Access denied for user 'ana' [1045]")
   assert_eq(e.fields["sqlstate"] ?? "", "28000")
   l.close_listener()
@@ -267,7 +268,7 @@ fn test_the_whole_password_never_travels_in_clear_text() -> ! {
   let l = listen(23304)
   spawn full_server(l)
   let e = failure(mysql.connect(url(23304)))
-  assert_eq(mysql.kind_text(e.kind), "Forbidden")
+  assert_eq(tracing.kind_text(e.kind), "Forbidden")
   assert(e.message.contains("ssl_mode=require"), e.message)
   assert(e.message.contains("server_public_key"), e.message)
   l.close_listener()
@@ -312,12 +313,12 @@ fn test_unknown_and_unsafe_login_methods() -> ! {
   let l = listen(23306)
   spawn odd_switch_server(l, "client_ed25519")
   let e = failure(mysql.connect(url(23306)))
-  assert_eq(mysql.kind_text(e.kind), "Invalid")
+  assert_eq(tracing.kind_text(e.kind), "Invalid")
   assert(e.message.contains("client_ed25519"), e.message)
 
   spawn odd_switch_server(l, "mysql_clear_password")
   let clear = failure(mysql.connect(url(23306)))
-  assert_eq(mysql.kind_text(clear.kind), "Forbidden")
+  assert_eq(tracing.kind_text(clear.kind), "Forbidden")
   assert(clear.message.contains("only over TLS"), clear.message)
   l.close_listener()
 }
@@ -339,7 +340,7 @@ fn test_servers_that_arent_mysql() -> ! {
 
   // Too many connections, said before the greeting.
   spawn speaker(l, err_packet(1040, "08004", "Too many connections"))
-  assert_eq(mysql.kind_text(failure(mysql.connect(url(23307))).kind), "Unavailable")
+  assert_eq(tracing.kind_text(failure(mysql.connect(url(23307))).kind), "Unavailable")
 
   // TLS asked for, but not offered.
   spawn speaker(l, greeting("mysql_native_password"))
@@ -351,7 +352,7 @@ fn test_servers_that_arent_mysql() -> ! {
 
 fn test_nobody_listening() -> ! {
   let e = failure(mysql.connect("mysql://ana:secret@127.0.0.1:23399/shop?connect_timeout=2"))
-  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert_eq(tracing.kind_text(e.kind), "Unavailable")
 }
 
 // ------------------------------------------------------------ addresses
@@ -370,7 +371,7 @@ fn test_addresses_that_dont_work() -> ! {
   ]
   for pair in bad {
     let e = failure(mysql.connect(pair[0]))
-    assert_eq(mysql.kind_text(e.kind), "Invalid")
+    assert_eq(tracing.kind_text(e.kind), "Invalid")
     assert(e.message.contains(pair[1]), "{pair[0]}: {e.message}")
   }
 }
@@ -579,7 +580,7 @@ fn test_a_server_that_stops_reading() -> ! {
   match db.query("select '{"x".repeat(20_000_000)}'", []) {
     ok(_) -> panic("nobody read it")
     err(e) -> {
-      assert_eq(mysql.kind_text(e.kind), "Unavailable")
+      assert_eq(tracing.kind_text(e.kind), "Unavailable")
       assert_eq(e.fields["timeout"] ?? "", "yes")
       assert(e.message.contains("didn't take the statement in time"))
     }
@@ -816,7 +817,7 @@ fn test_a_closed_connection_refuses_work() -> ! {
 
 fn test_nobody_listening_without_a_time_limit() -> ! {
   let e = failure(mysql.connect("mysql://ana@127.0.0.1:23398/shop"))
-  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert_eq(tracing.kind_text(e.kind), "Unavailable")
 }
 
 fn test_a_pool_whose_server_fails_a_ping() -> ! {
@@ -825,7 +826,7 @@ fn test_a_pool_whose_server_fails_a_ping() -> ! {
   let db = mysql.pool(url(23321), 1)?
   match db.ping() {
     ok -> panic("it answered")
-    err(e) -> assert_eq(mysql.kind_text(e.kind), "Unavailable")
+    err(e) -> assert_eq(tracing.kind_text(e.kind), "Unavailable")
   }
   db.close()
   l.close_listener()

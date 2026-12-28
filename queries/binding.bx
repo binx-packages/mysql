@@ -1,0 +1,62 @@
+/*
+  A prepared statement run with its values: the message that carries them.
+*/
+
+import connection.deadlines.{after}
+import connection.wire.{Writer, packet}
+import queries.answers.{Known, Outcome, answer, no_known}
+import queries.statements.{Statement}
+
+fn run_now(st: Statement, params: List[String?]) -> Outcome! {
+  run_with(st, params, no_known())
+}
+
+fn run_with(st: Statement, params: List[String?], known: Known) -> Outcome! {
+  if params.len() != st.params {
+    return Invalid("mysql: this statement takes {st.params} values, got {params.len()}")
+  }
+
+  // COM_STMT_EXECUTE: no cursor, once; then which values are NULL, their
+  // types (all text: the server converts each to its column's type), and
+  // the values.
+  var body = Writer()
+  body.int32(0) // room for the packet's head
+  body.byte(23)
+  body.int32(st.id)
+  body.byte(0)
+  body.int32(1)
+  if params.len() > 0 {
+    var nulls = 0
+    for i in 0..params.len() {
+      match params[i] {
+        none -> nulls = nulls | (1 << (i % 8))
+        some(_) -> {}
+      }
+      if i % 8 == 7 or i == params.len() - 1 {
+        body.byte(nulls)
+        nulls = 0
+      }
+    }
+    body.byte(1)
+    for _ in params {
+      body.byte(253)
+      body.byte(0)
+    }
+    for p in params {
+      match p {
+        none -> {}
+        some(v) -> body.text(v)
+      }
+    }
+  }
+
+  if body.data.len() - 4 < 16777215 {
+    body.seal()
+    st.db.link.send(body.done(), after(st.db.cfg.timeout))?
+  } else {
+    // 16 MB or more: several packets.
+    let all = body.done()
+    st.db.link.send(packet(0, all.slice(4, all.len())), after(st.db.cfg.timeout))?
+  }
+  answer(st.db, true, known)
+}

@@ -1,0 +1,121 @@
+/*
+  Transactions: begin, commit, rollback, savepoints, and
+  `transaction(...)`, which can't be left open by mistake.
+*/
+
+import connection.connections.{Conn}
+import connection.wire.{octets}
+import pool.lending.{borrow_for, give_back_after, give_back_as}
+import queries.answers.{command}
+import queries.names.{identifier}
+
+// Where a connection stands.
+enum Status {
+  Idle = "idle"
+  InTransaction = "transaction"
+}
+
+// How much a transaction sees of the others at work.
+enum Isolation {
+  ReadUncommitted = "read uncommitted"
+  ReadCommitted = "read committed"
+
+  // MySQL's default.
+  RepeatableRead = "repeatable read"
+  Serializable = "serializable"
+}
+
+extend Conn {
+  // Starts a transaction: what it does is seen by others only after `commit`,
+  // and `rollback` undoes it all.
+  fn begin(self) -> ! {
+    self.run("start transaction")?
+  }
+
+  fn commit(self) -> ! {
+    self.run("commit")?
+  }
+
+  fn rollback(self) -> ! {
+    self.run("rollback")?
+  }
+
+  // A point inside a transaction to roll back to, without undoing all of it.
+  fn savepoint(self, name: String) -> ! {
+    self.run("savepoint {identifier(name)}")?
+  }
+
+  fn rollback_to(self, name: String) -> ! {
+    self.run("rollback to savepoint {identifier(name)}")?
+  }
+
+  fn release_savepoint(self, name: String) -> ! {
+    self.run("release savepoint {identifier(name)}")?
+  }
+
+  // Runs `work` in a transaction: committed if it succeeds, rolled back if
+  // it fails (and the failure is given back). On a pool, one connection
+  // serves the whole of it.
+  fn transaction[T](self, work: fn(Conn) -> T!) -> T! {
+    self.transaction_from(none, channel(1), work)
+  }
+
+  // `transaction` at an isolation level. A deadlock fails with Conflict
+  // (error 1213): run it again.
+  fn transaction_with[T](self, isolation: Isolation, work: fn(Conn) -> T!) -> T! {
+    self.transaction_from(isolation, channel(1), work)
+  }
+
+  // `ended` gets the server's status flags after the commit.
+  private fn transaction_from[T](self, isolation: Isolation?, ended: Channel[Int], work: fn(Conn) -> T!) -> T! {
+    // A transaction needs one connection from start to end.
+    match self.link {
+      Pooled(box) -> {
+        let c = borrow_for(self, box)?
+        let out: T! = c.transaction_from(isolation, ended, work)
+        match out {
+          err(e) -> give_back_after(c, box, e)
+          _ -> give_back_as(c, box, ended.receive() ?? 1)
+        }
+        return out
+      }
+      _ -> {}
+    }
+
+    // The level, for the next transaction only.
+    match isolation {
+      some(level) -> {
+        let set = match level {
+          ReadUncommitted -> "set transaction isolation level read uncommitted"
+          ReadCommitted -> "set transaction isolation level read committed"
+          RepeatableRead -> "set transaction isolation level repeatable read"
+          Serializable -> "set transaction isolation level serializable"
+        }
+        self.run(set)?
+      }
+      none -> {}
+    }
+    self.run("start transaction")?
+
+    let out: T! = work(self)
+    match out {
+      // Undo, then fail with the same error. If even the rollback can't
+      // reach the server, the server undoes it when the connection drops.
+      err(_) -> self.run("rollback") catch _ {}
+      _ -> ended.send(self.run_whole("commit")?.status)
+    }
+    out
+  }
+
+  // Where the connection stands.
+  fn status(self) -> Status! {
+    match self.link {
+      Pooled(_) -> return Idle
+      _ -> {}
+    }
+
+    // COM_PING answers with an OK that carries the server's status.
+    let out = command(self, octets([14]))?
+    if out.status & 1 != 0 { InTransaction } else { Idle }
+  }
+}

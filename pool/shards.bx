@@ -1,0 +1,108 @@
+/*
+  Rows spread over several databases by a key, a pool for each.
+*/
+
+import connection.addresses.{parse_url}
+import connection.connections.{Conn}
+import pool.pooling.{pool}
+
+/*
+  Rows spread over several databases by a key (a customer, a tenant), each
+  with its own pool, as the postgres package's shards:
+
+    let db = mysql.shards(["mysql://app:secret@db-1/shop", "mysql://app:secret@db-2/shop"], 10)?
+    db.on(customer_id).exec("insert into orders (customer_id, total) values (?, ?)", [customer_id, "42.50"])?
+
+  A key's database comes from the key and the databases' names
+  (host:port/database), by rendezvous hashing: every program with the same
+  list finds the same one, in any order. A database that is down is never
+  replaced by another: its keys fail with Unavailable until it's back.
+*/
+fn shards(urls: List[String], size: Int) -> Shards! {
+  if urls.len() == 0 {
+    return Invalid("mysql: shards need at least one database")
+  }
+
+  var names: List[String] = []
+  var pools: Map[String, Conn] = {}
+  for url in urls {
+    let cfg = parse_url(url) catch e {
+      close_all(pools)
+      return e
+    }
+    let name = "{cfg.host}:{cfg.port}/{cfg.database}"
+    if pools.has(name) {
+      close_all(pools)
+      return Invalid("mysql: the database {name} is listed twice")
+    }
+    let p = pool(url, size) catch e {
+      close_all(pools)
+      return e
+    }
+    names.push(name)
+    pools[name] = p
+  }
+
+  Shards(names, pools)
+}
+
+type Shards {
+  names: List[String]
+  pools: Map[String, Conn]
+
+  // The pool of the database holding `key`.
+  fn on(self, key: String) -> Conn {
+    self.pools[self.shard_of(key)] ?? panic("mysql: a shard without a pool")
+  }
+
+  // The name (host:port/database) of the database holding `key`.
+  fn shard_of(self, key: String) -> String {
+    var best = ""
+    var top = -1
+    for n in self.names {
+      // 63 bits from two hashes: a tie would need both to match.
+      let score = ((fnv32("{n}\n{key}") >> 1) << 32) | fnv32("{key}\n{n}")
+      if score > top {
+        top = score
+        best = n
+      }
+    }
+    best
+  }
+
+  // Every database's pool, in the order given.
+  fn all(self) -> List[Conn] {
+    var out: List[Conn] = []
+    for n in self.names {
+      out.push(self.pools[n] ?? panic("mysql: a shard without a pool"))
+    }
+    out
+  }
+
+  fn close(self) {
+    close_all(self.pools)
+  }
+}
+
+private fn close_all(pools: Map[String, Conn]) {
+  for n in pools.keys() {
+    match pools[n] {
+      some(p) -> p.close()
+      none -> {}
+    }
+  }
+}
+
+// FNV-1a over 32 bits, then mixed: the same for a name everywhere,
+// forever (a key's database depends on it). The same as the postgres
+// package's.
+private fn fnv32(s: String) -> Int {
+  var h = 2166136261
+  let b = s.to_bytes()
+  for i in 0..b.len() {
+    h = ((h ^ b.byte(i)) * 16777619) & 4294967295
+  }
+  h = ((h ^ (h >> 16)) * 73244475) & 4294967295
+  h = ((h ^ (h >> 16)) * 73244475) & 4294967295
+  h ^ (h >> 16)
+}

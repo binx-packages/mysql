@@ -1,0 +1,106 @@
+/*
+  Prepared statements: once on the server, run many times.
+*/
+
+import connection.connections.{Conn}
+import connection.deadlines.{after}
+import connection.server_errors.{server_error}
+import connection.tracing.{trace_done, trace_failed, trace_start}
+import connection.wire.{empty, octets, packet}
+import queries.answers.{Outcome, read_from}
+import queries.binding.{run_now}
+import queries.kept.{closed}
+import rows.blocks.{Block}
+import rows.rows.{Row}
+
+extend Conn {
+  // Prepares `sql` once on the server, to run it many times with different
+  // values. A statement belongs to its connection: on a pool, prepare it on
+  // `db.acquire()`.
+  @sql(sql)
+  fn prepare(self, sql: String) -> Statement! {
+    match self.link {
+      Pooled(_) -> return Invalid("mysql: a statement belongs to one connection: prepare it on db.acquire(), not on the pool")
+      _ -> {}
+    }
+    prepare_now(self, sql)
+  }
+}
+
+// A statement prepared once on the server, to run many times.
+type Statement {
+  db: Conn
+  id: Int
+  sql: String
+
+  // How many values it takes (each `?`).
+  params: Int
+
+  // Runs the statement with these values, and gives its rows.
+  @fills(blocks)
+  fn fetch(self, params: List[String?]) -> List[Row]! {
+    run_statement(self, params)?.rows()
+  }
+
+  // The same, as the server sent them, to fill a type of yours.
+  fn blocks(self, params: List[String?]) -> List[Block]! {
+    run_statement(self, params)?.blocks
+  }
+
+  // Runs the statement with these values, and gives how many rows it changed.
+  fn apply(self, params: List[String?]) -> Int! {
+    run_statement(self, params)?.affected
+  }
+
+  // Frees the statement on the server. (COM_STMT_CLOSE has no answer.)
+  fn release(self) -> ! {
+    self.db.link.send(closed([self.id]), after(self.db.cfg.timeout))?
+  }
+}
+
+private fn run_statement(st: Statement, params: List[String?]) -> Outcome! {
+  let t = trace_start(st.db, st.sql)
+  let out = run_now(st, params) catch e {
+    trace_failed(st.db, t, e)
+    return e
+  }
+  trace_done(st.db, t, out.count())
+  out
+}
+
+@sql(sql)
+fn prepare_now(conn: Conn, sql: String) -> Statement! {
+  // COM_STMT_PREPARE: the statement's number, then a description of each
+  // value it takes and each column it gives.
+  conn.link.send(packet(0, octets([22]) + sql.to_bytes()), after(conn.cfg.timeout))?
+  let deadline = after(conn.cfg.timeout)
+
+  let first = read_from(conn, empty(), 0, deadline)?
+  var buf = first.buf
+  var at = first.at
+  let p = first.payload
+  if p.byte(0) == 255 {
+    return server_error(p)
+  }
+
+  let id = p.uint32_le(1)
+  let ncols = p.uint16_le(5)
+  let nparams = p.uint16_le(7)
+
+  for _ in 0..nparams {
+    let d = read_from(conn, buf, at, deadline)?
+    buf = d.buf
+    at = d.at
+  }
+  for _ in 0..ncols {
+    let d = read_from(conn, buf, at, deadline)?
+    buf = d.buf
+    at = d.at
+  }
+
+  Statement(conn, id, sql, nparams)
+}
+
+fn free(st: Statement) {
+  st.release() catch gone {}
+}
