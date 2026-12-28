@@ -193,7 +193,7 @@ fn test_queries_values_and_nulls() -> ! {
   db.run("drop procedure if exists adults; create procedure adults() select name from people where age >= 1")
   assert_eq(db.query("call adults()", []).len(), 1)
 
-  assert_eq(db.status(), "idle")
+  assert_eq(db.status(), mysql.Idle)
   db.ping()
   db.close()
 }
@@ -307,7 +307,7 @@ fn test_a_transaction_gives_a_value() -> ! {
     })
     assert_eq(id, 1)
 
-    let order = c.transaction_with("serializable", fn(tx) -> Placed! {
+    let order = c.transaction_with(mysql.Serializable, fn(tx) -> Placed! {
       tx.exec("insert into placed (city) values ('Gatineau')", [])
       let row = tx.one("select id, city from placed where city = 'Gatineau'", [])
       Placed(row.int("id") ?? 0, row.string("city") ?? "")
@@ -333,7 +333,7 @@ fn test_transactions_commit_or_roll_back() -> ! {
   db.exec("insert into accounts values (1, 100), (2, 0)", [])
 
   db.transaction(fn(tx: mysql.Conn) -> ! {
-    assert_eq(tx.status(), "transaction")
+    assert_eq(tx.status(), mysql.InTransaction)
     tx.exec("update accounts set cents = cents - 30 where id = 1", [])
     tx.exec("update accounts set cents = cents + 30 where id = 2", [])
   })
@@ -343,11 +343,11 @@ fn test_transactions_commit_or_roll_back() -> ! {
   let e = failed(fail_inside(db))
   assert_eq(e.message, "no more money")
   assert_eq(db.one("select cents from accounts where id = 2", []).int("cents") ?? 0, 30)
-  assert_eq(db.status(), "idle")
+  assert_eq(db.status(), mysql.Idle)
 
   // Isolation levels, by hand, and savepoints.
   // The transaction's own level, as InnoDB reports it once it has read.
-  db.transaction_with("serializable", fn(tx: mysql.Conn) -> ! {
+  db.transaction_with(mysql.Serializable, fn(tx: mysql.Conn) -> ! {
     tx.query("select * from accounts", [])
     let level = tx.one("select trx_isolation_level as level from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()", [])
     assert_eq(level.string("level") ?? "", "SERIALIZABLE")
@@ -360,9 +360,10 @@ fn test_transactions_commit_or_roll_back() -> ! {
     let level = tx.one("select trx_isolation_level as level from information_schema.innodb_trx where trx_mysql_thread_id = connection_id()", [])
     assert_eq(level.string("level") ?? "", "REPEATABLE READ")
   })
-  match db.transaction_with("whenever", fn(tx: mysql.Conn) -> ! {}) {
-    ok -> panic("a level that doesn't exist")
-    err(bad) -> assert(bad.message.contains("isolation level"), bad.message)
+  for level in mysql.Isolation.all() {
+    db.transaction_with(level, fn(tx: mysql.Conn) -> ! {
+      let _ = tx.query("select * from accounts", [])
+    })
   }
 
   db.begin()

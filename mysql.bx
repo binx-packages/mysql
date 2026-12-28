@@ -56,6 +56,22 @@ private fn left_until(deadline: Int) -> Int {
   if left > 1 { left } else { 1 }
 }
 
+// Where a connection stands.
+enum Status {
+  Idle = "idle"
+  InTransaction = "transaction"
+}
+
+// How much a transaction sees of the others at work.
+enum Isolation {
+  ReadUncommitted = "read uncommitted"
+  ReadCommitted = "read committed"
+
+  // MySQL's default.
+  RepeatableRead = "repeatable read"
+  Serializable = "serializable"
+}
+
 // How a connection reaches the server: plain TCP, TLS, or through a pool
 // (a process that lends real connections: see `pool`).
 enum Link {
@@ -84,6 +100,21 @@ enum Link {
       Pooled(_) -> {}
     }
     sent
+  }
+
+  // Whether nothing came since the last answer. On a connection that rests,
+  // anything is bad news: its end, or the server saying why it ends it.
+  fn quiet(self) -> Bool {
+    match self {
+      Plain(c) -> {
+        let _ = c.read_bytes_within(0) catch nothing { return true }
+      }
+      Secure(c) -> {
+        let _ = c.read_bytes_within(0) catch nothing { return true }
+      }
+      Pooled(_) -> {}
+    }
+    false
   }
 
   // This process has the connection from now on. false if it's closed.
@@ -146,6 +177,9 @@ type Conn {
   // back to. -1 and none for a connection of its own.
   lent: Int
   home: Channel[Ask]?
+
+  // It was resting in the pool, and may have died there: see `borrow`.
+  rested: Bool
 
   // Who hears about each statement (see `traced`): none for nobody.
   tracer: Tracer?
@@ -254,23 +288,28 @@ type Conn {
     match self.link {
       Pooled(box) -> {
         let c = borrow_for(self, box)?
-        let n = c.run(sql) catch e {
+        let out = c.run_whole(sql) catch e {
           give_back_after(c, box, e)
           return e
         }
-        give_back(c, box)
-        return n
+        give_back_as(c, box, out.status)
+        return out.affected
       }
       _ -> {}
     }
+    self.run_whole(sql)?.affected
+  }
 
+  // `run` on this connection, with all that the answer said.
+  @sql(sql)
+  private fn run_whole(self, sql: String) -> Outcome! {
     let t = trace_start(self, sql)
     let out = command(self, octets([3]) + sql.to_bytes()) catch e {
       trace_failed(self, t, e)
       return e
     }
     trace_done(self, t, -1)
-    out.affected
+    out
   }
 
   // A statement with its values, which never go into the SQL's text: the
@@ -284,7 +323,7 @@ type Conn {
           give_back_after(c, box, e)
           return e
         }
-        give_back(c, box)
+        give_back_as(c, box, out.status)
         return out
       }
       _ -> {}
@@ -337,34 +376,43 @@ type Conn {
   // it fails (and the failure is given back). On a pool, one connection
   // serves the whole of it.
   fn transaction[T](self, work: fn(Conn) -> T!) -> T! {
-    self.transaction_with("", work)
+    self.transaction_from(none, channel(1), work)
   }
 
-  // `transaction` at an isolation level: "read uncommitted", "read
-  // committed", "repeatable read" (MySQL's default) or "serializable". A
-  // deadlock fails with Conflict (error 1213): run it again.
-  fn transaction_with[T](self, isolation: String, work: fn(Conn) -> T!) -> T! {
-    if isolation != "" and not has_text(["read uncommitted", "read committed", "repeatable read", "serializable"], isolation) {
-      return Invalid("mysql: the isolation level is \"read uncommitted\", \"read committed\", \"repeatable read\" or \"serializable\", not \"{isolation}\"")
-    }
+  // `transaction` at an isolation level. A deadlock fails with Conflict
+  // (error 1213): run it again.
+  fn transaction_with[T](self, isolation: Isolation, work: fn(Conn) -> T!) -> T! {
+    self.transaction_from(isolation, channel(1), work)
+  }
 
+  // `ended` gets the server's status flags after the commit.
+  private fn transaction_from[T](self, isolation: Isolation?, ended: Channel[Int], work: fn(Conn) -> T!) -> T! {
     // A transaction needs one connection from start to end.
     match self.link {
       Pooled(box) -> {
         let c = borrow_for(self, box)?
-        let out: T! = c.transaction_with(isolation, work)
+        let out: T! = c.transaction_from(isolation, ended, work)
         match out {
           err(e) -> give_back_after(c, box, e)
-          _ -> give_back(c, box)
+          _ -> give_back_as(c, box, ended.receive() ?? 1)
         }
         return out
       }
       _ -> {}
     }
 
-    if isolation != "" {
-      // For the next transaction only.
-      self.run("set transaction isolation level {one_checked(isolation)}")?
+    // The level, for the next transaction only.
+    match isolation {
+      some(level) -> {
+        let set = match level {
+          ReadUncommitted -> "set transaction isolation level read uncommitted"
+          ReadCommitted -> "set transaction isolation level read committed"
+          RepeatableRead -> "set transaction isolation level repeatable read"
+          Serializable -> "set transaction isolation level serializable"
+        }
+        self.run(set)?
+      }
+      none -> {}
     }
     self.run("start transaction")?
 
@@ -373,21 +421,21 @@ type Conn {
       // Undo, then fail with the same error. If even the rollback can't
       // reach the server, the server undoes it when the connection drops.
       err(_) -> self.run("rollback") catch _ {}
-      _ -> self.run("commit")?
+      _ -> ended.send(self.run_whole("commit")?.status)
     }
     out
   }
 
-  // Where the connection stands: "idle", or "transaction" (inside one).
-  fn status(self) -> String! {
+  // Where the connection stands.
+  fn status(self) -> Status! {
     match self.link {
-      Pooled(_) -> return "idle"
+      Pooled(_) -> return Idle
       _ -> {}
     }
 
     // COM_PING answers with an OK that carries the server's status.
     let out = command(self, octets([14]))?
-    if out.status & 1 != 0 { "transaction" } else { "idle" }
+    if out.status & 1 != 0 { InTransaction } else { Idle }
   }
 
   // Asks the server whether it's there.
@@ -881,17 +929,28 @@ private fn borrow_for(conn: Conn, box: Channel[Ask]) -> Conn! {
   c
 }
 
+// Gives it back after an answer, which said where the connection stands
+// (its flag 1: inside a transaction): the server isn't asked again.
+private fn give_back_as(conn: Conn, box: Channel[Ask], status: Int) {
+  if status & 1 == 0 {
+    box.send(Give(conn.lent, true))
+  } else {
+    give_back(conn, box)
+  }
+}
+
 // Gives a borrowed connection back: idle again if it's healthy (after
 // rolling back a transaction left open), closed if it's broken.
 private fn give_back(conn: Conn, box: Channel[Ask]) {
   // Without its tracer: rolling back for the pool isn't your statement.
-  let mine = Conn(conn.link, conn.cfg, conn.id, conn.version, -1, none, none, conn.kept)
+  let mine = Conn(conn.link, conn.cfg, conn.id, conn.version, -1, none, false, none, conn.kept)
 
-  let state = mine.status() catch broken { "broken" }
-  var healthy = state == "idle"
-
-  if state == "transaction" {
-    healthy = (mine.run("rollback") catch failed { -1 }) >= 0
+  let healthy = match mine.status() {
+    ok(status) -> match status {
+      Idle -> true
+      InTransaction -> (mine.run("rollback") catch failed { -1 }) >= 0
+    }
+    err(_) -> false
   }
 
   box.send(Give(conn.lent, healthy))
@@ -1405,7 +1464,7 @@ type Config {
     body = body + cstr(plugin) + attributes(self)
     link.send(packet(seq, body), deadline)?
 
-    let conn = Conn(link, self, greeting.id, greeting.version, -1, none, none, nothing_kept(self.statement_cache))
+    let conn = Conn(link, self, greeting.id, greeting.version, -1, none, false, none, nothing_kept(self.statement_cache))
     authenticate(conn, plugin, greeting.nonce, encrypted, deadline) catch e {
       link.shut()
       return e
@@ -1919,7 +1978,7 @@ fn pool(url: String, size: Int) -> Conn! {
   let box: Channel[Ask] = channel()
   spawn keep(box, cfg, size, first)
 
-  Conn(Pooled(box), cfg, 0, first.version, -1, none, none, [])
+  Conn(Pooled(box), cfg, 0, first.version, -1, none, false, none, [])
 }
 
 // What the pool's process is asked.
@@ -2037,7 +2096,8 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
 
       var conn: Conn? = none
 
-      if idle.len() > 0 {
+      let rested = idle.len() > 0
+      if rested {
         let oldest = idle.keys()[0]
         conn = idle[oldest]
         idle.remove(oldest)
@@ -2065,6 +2125,7 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
           var lend = c
           lend.lent = serial
           lend.home = box
+          lend.rested = rested
 
           lent[serial] = c
           guards[serial] = spawn guard(w.who, serial, box)
@@ -2083,13 +2144,23 @@ private fn guard(who: Process, id: Int, box: Channel[Ask]) {
   box.send(Lost(id))
 }
 
-// Asks the pool for a connection, and waits for it.
+/*
+  Asks the pool for a connection, and waits for it. One that died while it
+  rested (the server restarted, or closes connections nobody uses) goes back
+  to be closed, and the pool gives another: the query that comes never knows.
+*/
 private fn borrow(box: Channel[Ask]) -> Conn! {
-  let reply: Channel[Conn!] = channel()
-  box.send(Take(reply, process.current()))
+  while true {
+    let reply: Channel[Conn!] = channel()
+    box.send(Take(reply, process.current()))
 
-  // The pool always answers (it never closes its mailbox).
-  reply.receive() ?? Unavailable("mysql: the pool is closed")
+    // The pool always answers (it never closes its mailbox).
+    let c: Conn = reply.receive() ?? Unavailable("mysql: the pool is closed")
+    if not c.rested or c.link.quiet() {
+      return c
+    }
+    box.send(Give(c.lent, false))
+  }
 }
 
 // ================================================================ shards
@@ -2929,12 +3000,6 @@ private fn has_int(xs: List[Int], x: Int) -> Bool {
 @trusted(sql)
 private fn quoted(text: String) -> String {
   "'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
-}
-
-// A word that was found in a list of the ones allowed.
-@trusted(sql)
-private fn one_checked(word: String) -> String {
-  word
 }
 
 /*

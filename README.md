@@ -109,7 +109,7 @@ Text is UTF-8 throughout (`utf8mb4`: emoji included), and the connection's time 
 |---|---|
 | `db.server_version()` | The server's version, as it says it: `"8.4.3"`, `"11.4.4-MariaDB"`. |
 | `db.is_mariadb()` | `true` on MariaDB. |
-| `db.status()` | `"idle"` or `"transaction"` (inside one). |
+| `db.status()` | `mysql.Idle` or `mysql.InTransaction`. |
 | `db.ping()` | Fails if the server doesn't answer. |
 | `db.close()` | Closes the connection. Using it afterwards fails with `Unavailable` ("the connection is closed"). |
 
@@ -180,7 +180,7 @@ let id = db.transaction(fn(tx) -> Int! {
 | Function | Does |
 |---|---|
 | `db.transaction(work)` | As above. On a pool, the whole transaction runs on one borrowed connection. |
-| `db.transaction_with(isolation, work)` | The same at an isolation level: `"read uncommitted"`, `"read committed"`, `"repeatable read"` (MySQL's default) or `"serializable"`. A deadlock fails with `Conflict` (error 1213): run it again. |
+| `db.transaction_with(isolation, work)` | The same at an isolation level: `mysql.ReadUncommitted`, `mysql.ReadCommitted`, `mysql.RepeatableRead` (MySQL's default) or `mysql.Serializable`. A deadlock fails with `Conflict` (error 1213): run it again. |
 | `db.begin()`, `db.commit()`, `db.rollback()` | The same by hand. |
 | `db.savepoint(name)`, `db.rollback_to(name)`, `db.release_savepoint(name)` | A point inside a transaction to roll back to. |
 
@@ -222,6 +222,8 @@ for request in requests {
 - A connection that comes back broken is closed and replaced. One left inside a transaction is rolled back. One held by a process that crashes is closed. No connection is ever lost.
 - The first connection opens at once, so a wrong address or password fails at `pool(...)`. The others open when they're needed.
 - `db.acquire()` takes one connection for yourself: for a prepared statement, a cancel, or several calls in a row on the same connection. `close()` gives it back.
+- A connection that the server closed while it rested (a restart, a limit on idle ones) is replaced before it's lent: the query that comes never knows. Looking costs about a microsecond, and no trip to the server.
+- A query on the pool is one trip to the server, as on a connection of its own. Give a connection back inside a transaction, and the pool rolls it back.
 - `db.close()` on the pool closes all of its connections. Processes still waiting for one get `Unavailable` ("the pool is closed").
 
 Without a pool, a connection serves one process at a time: give each process its own, or use a pool.

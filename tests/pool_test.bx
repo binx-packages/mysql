@@ -2,6 +2,7 @@
 // a real server: run with ./test.sh (a read-only server listens on 53307).
 
 import mysql
+import net
 import process
 import time
 
@@ -46,7 +47,7 @@ fn test_a_pool_shared_by_many_processes() -> ! {
   assert_eq(db.insert("insert into pooled (name) values (?)", ["Ana"]), 1)
   assert_eq(db.exec("update pooled set name = ?", ["Bia"]), 1)
   db.ping()
-  assert_eq(db.status(), "idle")
+  assert_eq(db.status(), mysql.Idle)
   db.transaction(fn(tx: mysql.Conn) -> ! {
     tx.exec("insert into pooled (name) values (?)", ["Caio"])
   })
@@ -389,4 +390,142 @@ fn who(db: mysql.Conn) -> String! {
 fn use_and_stay(db: mysql.Conn, used: Channel[String]) {
   used.send(who(db) ?? "failed")
   time.sleep(60_000)
+}
+
+// ------------------------------------------------------------ trips, and connections that die
+
+// Sends on what arrives, and tells `sent` about each piece.
+private fn pass(from: net.Conn, to: net.Conn, sent: Channel[Int]) {
+  while true {
+    match from.read_bytes() {
+      some(b) -> {
+        sent.send(b.len())
+        to.write_bytes(b)
+      }
+      none -> {
+        to.close()
+        return
+      }
+    }
+  }
+}
+
+// Stands between a client and the server, for one connection.
+private fn between(l: net.Listener, asked: Channel[Int], answered: Channel[Int]) {
+  let near = l.accept() ?? panic("no client")
+  let far = net.connect("127.0.0.1", 53306) catch e {
+    panic(e.message)
+  }
+  let back = spawn pass(far, near, answered)
+  pass(near, far, asked)
+  let _ = back.wait()
+}
+
+private fn count(sent: Channel[Int]) -> Int {
+  var n = 0
+  while true {
+    match sent.receive_within(0).value() {
+      some(_) -> n += 1
+      none -> return n
+    }
+  }
+}
+
+/*
+  A query on a pool is one trip to the server. (It was two: when the
+  connection came back, the pool asked whether it was idle, which the answer
+  to the query had said.)
+*/
+fn test_a_pooled_query_is_one_trip() -> ! {
+  let l = net.listen(0) ?? panic("no free port")
+  let asked: Channel[Int] = channel()
+  spawn between(l, asked, channel())
+  let db = mysql.pool(url().replace("53306", "{l.port}"), 1)
+
+  // The second time, the server keeps the statement; from then on only the
+  // values go.
+  for i in 0..3 {
+    let _ = db.query("select cast(? as signed) as n", ["{i}"])
+  }
+  let _ = count(asked)
+  for i in 0..10 {
+    assert_eq(db.one("select cast(? as signed) as n", ["{i}"]).int("n") ?? -1, i)
+  }
+  assert_eq(count(asked), 10)
+
+  for _ in 0..10 {
+    db.run("select 1")
+  }
+  assert_eq(count(asked), 10)
+
+  // Begin, the query, commit.
+  db.transaction(fn(tx) -> ! {
+    let _ = tx.query("select cast(? as signed) as n", ["1"])
+  })
+  assert_eq(count(asked), 3)
+  db.close()
+}
+
+// Connections the server closed while they rested in the pool (it
+// restarted) are replaced, and no query notices.
+fn test_connections_that_died_resting() -> ! {
+  let db = mysql.pool(url(), 4)
+  let held = [db.acquire()?, db.acquire()?, db.acquire()?, db.acquire()?]
+  var ids: List[String] = []
+  for c in held {
+    ids.push(who(c))
+  }
+  for c in held {
+    c.close()
+  }
+
+  let admin = mysql.connect(url())
+  for id in ids {
+    admin.run("kill {id.to_int() ?? 0}")
+  }
+  time.sleep(200)
+  for _ in 0..8 {
+    assert(not ids.contains(who(db)), "a connection that was closed")
+  }
+
+  // One that dies while a process holds it is closed when it comes back.
+  let one = db.acquire()
+  let id = who(one)
+  admin.run("kill {id.to_int() ?? 0}")
+  time.sleep(200)
+  one.close()
+  assert(who(db) != id, "a connection that was closed")
+  admin.close()
+  db.close()
+}
+
+// A transaction begun on the pool, where the next query may get another
+// connection, doesn't stay open in the one it reached.
+fn test_a_transaction_begun_on_the_pool_is_undone() -> ! {
+  let db = mysql.pool(url(), 1)
+  db.run("drop table if exists begun")
+  db.run("create table begun (id int)")
+  db.run("start transaction")
+  db.run("start transaction; insert into begun (id) values (1)")
+  assert_eq(db.one("select count(*) as n from begun", []).int("n") ?? -1, 0)
+  db.run("drop table begun")
+  db.close()
+}
+
+private fn kill_soon(id: String) -> ! {
+  time.sleep(300)
+  let admin = mysql.connect(url())
+  admin.run("kill {id.to_int() ?? 0}")
+  admin.close()
+}
+
+// Killed in the middle of a query: the query fails, the next one works.
+fn test_a_connection_killed_at_work() -> ! {
+  let db = mysql.pool(url(), 1)
+  let id = who(db)
+  spawn kill_soon(id)
+  let e = failure(db.query("select sleep(20)", []))
+  assert_eq(mysql.kind_text(e.kind), "Unavailable")
+  assert(who(db) != id, "a connection that was killed")
+  db.close()
 }
