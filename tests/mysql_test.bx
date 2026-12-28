@@ -8,7 +8,7 @@ import time
 // The test user: caching_sha2_password on MySQL, the native method on
 // MariaDB, with a password full of characters to escape.
 fn url() -> String {
-  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop"
+  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop"
 }
 
 fn tls() -> String {
@@ -72,7 +72,7 @@ fn test_a_full_login_without_tls_needs_the_servers_key() -> ! {
 
   // sha256_password always needs the whole password: refused without TLS
   // or a key...
-  let sha = "mysql://sha256_user:sha256%20secret@127.0.0.1:53306/shop"
+  let sha = "mysql://sha256_user:sha256%20secret@127.0.0.1:26306/shop"
   let e = failure(mysql.connect("{sha}?ssl_mode=disable"))
   assert_eq(mysql.kind_text(e.kind), "Forbidden")
   assert(e.message.contains("server_public_key"), e.message)
@@ -90,16 +90,16 @@ fn test_a_full_login_without_tls_needs_the_servers_key() -> ! {
 }
 
 fn test_wrong_passwords_and_missing_databases() -> ! {
-  let e = failure(mysql.connect("mysql://caching_user:wrong@127.0.0.1:53306/shop?{tls()}"))
+  let e = failure(mysql.connect("mysql://caching_user:wrong@127.0.0.1:26306/shop?{tls()}"))
   assert_eq(mysql.kind_text(e.kind), "Unauthorized")
   assert_eq(e.fields["code"] ?? "", "1045")
 
-  let nowhere = failure(mysql.connect("mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/nowhere?{tls()}"))
+  let nowhere = failure(mysql.connect("mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/nowhere?{tls()}"))
   assert_eq(mysql.kind_text(nowhere.kind), "Forbidden")
 }
 
 fn test_a_user_that_requires_tls() -> ! {
-  let tls_only = "mysql://tls_only:tls%20secret@127.0.0.1:53306/shop"
+  let tls_only = "mysql://tls_only:tls%20secret@127.0.0.1:26306/shop"
   // Without TLS: MySQL wants the whole password, which BinX won't send
   // in clear text; MariaDB refuses the login itself.
   let plain = failure(mysql.connect("{tls_only}?ssl_mode=disable"))
@@ -107,7 +107,7 @@ fn test_a_user_that_requires_tls() -> ! {
   mysql.connect("{tls_only}?{tls()}").close()
 
   // An empty password, and no database.
-  mysql.connect("mysql://empty_user@127.0.0.1:53306?{tls()}").close()
+  mysql.connect("mysql://empty_user@127.0.0.1:26306?{tls()}").close()
 }
 
 fn test_certificates_are_checked() -> ! {
@@ -282,7 +282,7 @@ fn test_server_errors_have_kinds() -> ! {
   db.close()
 
   // No permission.
-  let reader = mysql.connect("mysql://reader:reader%20secret@127.0.0.1:53306/shop?{tls()}")
+  let reader = mysql.connect("mysql://reader:reader%20secret@127.0.0.1:26306/shop?{tls()}")
   assert_eq(mysql.kind_text(failed(reader.exec("delete from unique_names", [])).kind), "Forbidden")
   reader.close()
 }
@@ -465,7 +465,7 @@ fn test_bytes_that_arent_text() -> ! {
 
 fn test_a_client_certificate() -> ! {
   // A user created with REQUIRE X509: refused without a certificate.
-  let cert_user = "mysql://cert_user:cert%20secret@127.0.0.1:53306/shop?{tls()}"
+  let cert_user = "mysql://cert_user:cert%20secret@127.0.0.1:26306/shop?{tls()}"
   assert_eq(mysql.kind_text(failure(mysql.connect(cert_user)).kind), "Unauthorized")
   let db = mysql.connect(cert_user + "&ssl_cert=tests/data/client.pem&ssl_key=tests/data/client.key")
   assert_eq(db.one("select current_user() as who", []).string("who") ?? "", "cert_user@%")
@@ -478,6 +478,6 @@ fn test_a_full_login_with_the_servers_key() -> ! {
   }
   // Users that never logged in over TLS: MySQL has no cached password,
   // so it asks for the whole one, sent encrypted with its RSA key.
-  mysql.connect("mysql://key_user:key%20secret@127.0.0.1:53306/shop?ssl_mode=disable&server_public_key=tests/data/server_public_key.pem").close()
-  mysql.connect("mysql://fetch_user:fetch%20secret@127.0.0.1:53306/shop?ssl_mode=disable&allow_public_key_retrieval=yes").close()
+  mysql.connect("mysql://key_user:key%20secret@127.0.0.1:26306/shop?ssl_mode=disable&server_public_key=tests/data/server_public_key.pem").close()
+  mysql.connect("mysql://fetch_user:fetch%20secret@127.0.0.1:26306/shop?ssl_mode=disable&allow_public_key_retrieval=yes").close()
 }

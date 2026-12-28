@@ -6,7 +6,7 @@
 import mysql
 import time
 
-let AT = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
+let AT = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 
 type Numbers {
   tiny: Int
@@ -315,7 +315,7 @@ fn test_a_row_in_several_packets() -> ! {
 
 // A question of 16 MB or more goes in several packets.
 fn test_a_value_in_several_packets() -> ! {
-  let admin = mysql.connect("mysql://root:root@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem")
+  let admin = mysql.connect("mysql://root:root@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem")
   if admin.is_mariadb() {
     // It takes 16 MB at most, unless it's told otherwise.
     let _ = admin.run("set global max_allowed_packet = 67108864")

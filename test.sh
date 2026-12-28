@@ -4,9 +4,9 @@
 #
 # MySQL 8.4 by default; another server with DB_IMAGE=mariadb:11.4 ./test.sh,
 # and every supported one, one after the other, with ./test.sh --all.
-# The server listens on 127.0.0.1:53306 with TLS (tests/data's certificates)
+# The server listens on 127.0.0.1:26306 with TLS (tests/data's certificates)
 # and one user per login method (tests/data/init.sql); a read-only one, for
-# target_session_attrs, on 53307.
+# target_session_attrs, on 26307.
 set -eu
 cd "$(dirname "$0")"
 
@@ -42,8 +42,8 @@ start() {
     -v "$PWD/tests/data:/testdata:ro" -v "$init:/docker-entrypoint-initdb.d:ro" "$image" \
     --ssl-ca=/testdata/trusted.pem --ssl-cert=/testdata/server.pem --ssl-key=/testdata/server.key $extra "$@" >/dev/null
 }
-start "$name" 53306
-start "$readonly_name" 53307 --read-only=ON
+start "$name" 26306
+start "$readonly_name" 26307 --read-only=ON
 trap 'docker rm -fv "$name" "$readonly_name" >/dev/null 2>&1; rm -rf "$init"' EXIT
 
 # Ready when root logs in over TCP and the test database exists.
@@ -65,7 +65,7 @@ binx test --coverage --min 100 "$@"
 # The example program runs too, against the same server.
 if [ "$#" -eq 0 ]; then
   echo "examples/cities.bx"
-  out=$(cd examples && DATABASE_URL="mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=../tests/data/ca.pem" binx run cities.bx)
+  out=$(cd examples && DATABASE_URL="mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=../tests/data/ca.pem" binx run cities.bx)
   echo "$out" | sed 's/^/  /'
   echo "$out" | tail -1 | grep -qx "done"
 fi

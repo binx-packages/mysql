@@ -1,5 +1,5 @@
 // The pool, time limits, cancelling, several servers and shards, against
-// a real server: run with ./test.sh (a read-only server listens on 53307).
+// a real server: run with ./test.sh (a read-only server listens on 26307).
 
 import mysql
 import net
@@ -7,7 +7,7 @@ import process
 import time
 
 fn url() -> String {
-  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
+  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 }
 
 fn at(base: String, db: String) -> String {
@@ -104,7 +104,7 @@ fn test_pools_that_cant_start() -> ! {
     ok(_) -> panic("an empty pool")
     err(e) -> assert(e.message.contains("at least 1"), e.message)
   }
-  match mysql.pool("mysql://caching_user:wrong@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem", 2) {
+  match mysql.pool("mysql://caching_user:wrong@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem", 2) {
     ok(_) -> panic("a wrong password")
     err(e) -> assert_eq(e.fields["code"] ?? "", "1045")
   }
@@ -198,7 +198,7 @@ fn test_cancel_from_another_process() -> ! {
 // ------------------------------------------------------------ several servers
 
 fn test_a_primary_and_a_replica() -> ! {
-  let both = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
+  let both = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26307,127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 
   let writer = mysql.connect(both + "&target_session_attrs=read-write")
   assert_eq(writer.one("select @@global.read_only as ro", []).int("ro") ?? -1, 0)
@@ -213,7 +213,7 @@ fn test_a_primary_and_a_replica() -> ! {
   }
 
   // Only the primary: no standby will do; a server that's down is skipped.
-  let only = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53399,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem&connect_timeout=2"
+  let only = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26399,127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem&connect_timeout=2"
   match mysql.connect(only + "&target_session_attrs=standby") {
     ok(_) -> panic("a standby")
     err(e) -> assert(e.message.contains("no server in the address will do"), e.message)
@@ -221,7 +221,7 @@ fn test_a_primary_and_a_replica() -> ! {
   mysql.connect(only + "&target_session_attrs=primary").close()
 
   // The other way to write servers: IPv6 in brackets, default ports.
-  match mysql.connect("mysql://u@[::1]:53398/shop?connect_timeout=1") {
+  match mysql.connect("mysql://u@[::1]:26398/shop?connect_timeout=1") {
     ok(_) -> panic("connected")
     err(e) -> assert_eq(mysql.kind_text(e.kind), "Unavailable")
   }
@@ -267,7 +267,7 @@ fn test_rows_spread_over_shards() -> ! {
     ok(_) -> panic("a bad address")
     err(e) -> assert(e.message.contains("mysql://"), e.message)
   }
-  match mysql.shards([urls[0], "mysql://caching_user:wrong@127.0.0.1:53306/shard_2?ssl_mode=require&ssl_ca=tests/data/ca.pem"], 1) {
+  match mysql.shards([urls[0], "mysql://caching_user:wrong@127.0.0.1:26306/shard_2?ssl_mode=require&ssl_ca=tests/data/ca.pem"], 1) {
     ok(_) -> panic("a wrong password")
     err(e) -> assert_eq(e.fields["code"] ?? "", "1045")
   }
@@ -347,7 +347,7 @@ fn test_closing_a_pool_while_processes_wait() -> ! {
 }
 
 fn test_servers_of_the_wrong_kind() -> ! {
-  let replica = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
+  let replica = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26307/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
   let primary = url()
   match mysql.connect(replica + "&target_session_attrs=primary") {
     ok(_) -> panic("a primary")
@@ -413,7 +413,7 @@ private fn pass(from: net.Conn, to: net.Conn, sent: Channel[Int]) {
 // Stands between a client and the server, for one connection.
 private fn between(l: net.Listener, asked: Channel[Int], answered: Channel[Int]) {
   let near = l.accept() ?? panic("no client")
-  let far = net.connect("127.0.0.1", 53306) catch e {
+  let far = net.connect("127.0.0.1", 26306) catch e {
     panic(e.message)
   }
   let back = spawn pass(far, near, answered)
@@ -440,7 +440,7 @@ fn test_a_pooled_query_is_one_trip() -> ! {
   let l = net.listen(0) ?? panic("no free port")
   let asked: Channel[Int] = channel()
   spawn between(l, asked, channel())
-  let db = mysql.pool(url().replace("53306", "{l.port}"), 1)
+  let db = mysql.pool(url().replace("26306", "{l.port}"), 1)
 
   // The second time, the server keeps the statement; from then on only the
   // values go.
