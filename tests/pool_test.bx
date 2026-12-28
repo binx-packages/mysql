@@ -6,7 +6,7 @@ import process
 import time
 
 fn url() -> String {
-  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 }
 
 fn at(base: String, db: String) -> String {
@@ -103,7 +103,7 @@ fn test_pools_that_cant_start() -> ! {
     ok(_) -> panic("an empty pool")
     err(e) -> assert(e.message.contains("at least 1"), e.message)
   }
-  match mysql.pool("mysql://caching_user:wrong@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem", 2) {
+  match mysql.pool("mysql://caching_user:wrong@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem", 2) {
     ok(_) -> panic("a wrong password")
     err(e) -> assert_eq(e.fields["code"] ?? "", "1045")
   }
@@ -197,7 +197,7 @@ fn test_cancel_from_another_process() -> ! {
 // ------------------------------------------------------------ several servers
 
 fn test_a_primary_and_a_replica() -> ! {
-  let both = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+  let both = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 
   let writer = mysql.connect(both + "&target_session_attrs=read-write")
   assert_eq(writer.one("select @@global.read_only as ro", []).int("ro") ?? -1, 0)
@@ -212,7 +212,7 @@ fn test_a_primary_and_a_replica() -> ! {
   }
 
   // Only the primary: no standby will do; a server that's down is skipped.
-  let only = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53399,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem&connect_timeout=2"
+  let only = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53399,127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem&connect_timeout=2"
   match mysql.connect(only + "&target_session_attrs=standby") {
     ok(_) -> panic("a standby")
     err(e) -> assert(e.message.contains("no server in the address will do"), e.message)
@@ -266,7 +266,7 @@ fn test_rows_spread_over_shards() -> ! {
     ok(_) -> panic("a bad address")
     err(e) -> assert(e.message.contains("mysql://"), e.message)
   }
-  match mysql.shards([urls[0], "mysql://caching_user:wrong@127.0.0.1:53306/shard_2?ssl_mode=require&ssl_ca=testdata/ca.pem"], 1) {
+  match mysql.shards([urls[0], "mysql://caching_user:wrong@127.0.0.1:53306/shard_2?ssl_mode=require&ssl_ca=tests/data/ca.pem"], 1) {
     ok(_) -> panic("a wrong password")
     err(e) -> assert_eq(e.fields["code"] ?? "", "1045")
   }
@@ -346,7 +346,7 @@ fn test_closing_a_pool_while_processes_wait() -> ! {
 }
 
 fn test_servers_of_the_wrong_kind() -> ! {
-  let replica = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+  let replica = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53307/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
   let primary = url()
   match mysql.connect(replica + "&target_session_attrs=primary") {
     ok(_) -> panic("a primary")

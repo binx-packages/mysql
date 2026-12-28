@@ -397,7 +397,7 @@ DB_IMAGE=mariadb:11.4 ./test.sh        # another server
 ./test.sh --all                        # every supported one, one after the other
 ```
 
-`test.sh` starts the server in Docker with TLS (the certificates in `testdata/`) and one user per login method, plus a read-only server for `target_session_attrs`, runs every test with coverage, then runs [examples/cities.bx](examples/cities.bx). Less than 100% of the package's lines run is a failure, on every server: what a server can't do (MariaDB has no `caching_sha2_password`, so no RSA keys) is checked against pretend servers that run everywhere (`wire_test.bx`, `keys_test.bx`).
+`test.sh` starts the server in Docker with TLS (the certificates in `tests/data/`) and one user per login method, plus a read-only server for `target_session_attrs`, runs every test with coverage, then runs [examples/cities.bx](examples/cities.bx). Less than 100% of the package's lines run is a failure, on every server: what a server can't do (MariaDB has no `caching_sha2_password`, so no RSA keys) is checked against pretend servers that run everywhere (`tests/wire_test.bx`, `tests/keys_test.bx`).
 
 ## License
 

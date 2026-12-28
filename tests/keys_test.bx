@@ -105,7 +105,7 @@ fn keyed(l: net.Listener, switch_to_sha256: Bool, send_key: Bool) {
   if send_key {
     // The request for the key (2 for caching_sha2, 1 for sha256), then
     // the key.
-    let _ = c.write_bytes(frame(seq, b([1]) + text(fs_read("testdata/rsa_public.pem"))))
+    let _ = c.write_bytes(frame(seq, b([1]) + text(fs_read("tests/data/rsa_public.pem"))))
     got = r.next(more)
     seq = got.seq + 1
   }
@@ -134,11 +134,11 @@ fn fs_read(path: String) -> String {
 fn test_the_password_encrypted_with_a_key_file() -> ! {
   let l = listen(23331)
   spawn keyed(l, false, false)
-  mysql.connect(url(23331) + "&server_public_key=testdata/rsa_public.pem")?.close()
+  mysql.connect(url(23331) + "&server_public_key=tests/data/rsa_public.pem")?.close()
 
   // sha256_password, switched to midway.
   spawn keyed(l, true, false)
-  mysql.connect(url(23331) + "&server_public_key=testdata/rsa_public.pem")?.close()
+  mysql.connect(url(23331) + "&server_public_key=tests/data/rsa_public.pem")?.close()
   l.close_listener()
 }
 
@@ -162,14 +162,14 @@ fn refused(l: net.Listener) {
 fn test_key_files_that_dont_work() -> ! {
   let l = listen(23333)
   spawn refused(l)
-  match mysql.connect(url(23333) + "&server_public_key=testdata/no-such-key.pem") {
+  match mysql.connect(url(23333) + "&server_public_key=tests/data/no-such-key.pem") {
     ok(_) -> panic("connected")
-    err(e) -> assert(e.message.contains("can't read server_public_key testdata/no-such-key.pem"), e.message)
+    err(e) -> assert(e.message.contains("can't read server_public_key tests/data/no-such-key.pem"), e.message)
   }
   spawn refused(l)
-  match mysql.connect(url(23333) + "&server_public_key=testdata/ca.pem") {
+  match mysql.connect(url(23333) + "&server_public_key=tests/data/ca.pem") {
     ok(_) -> panic("connected")
-    err(e) -> assert(e.message.contains("server_public_key testdata/ca.pem: crypto.rsa_encrypt"), e.message)
+    err(e) -> assert(e.message.contains("server_public_key tests/data/ca.pem: crypto.rsa_encrypt"), e.message)
   }
   l.close_listener()
 }
@@ -213,8 +213,8 @@ fn secure(l: tls.Listener) {
 }
 
 fn test_the_password_itself_over_tls() -> ! {
-  let l = tls.listen(23334, "testdata/server.pem", "testdata/server.key")?
+  let l = tls.listen(23334, "tests/data/server.pem", "tests/data/server.key")?
   spawn secure(l)
-  mysql.connect("mysql://ana:secret@localhost:23334/shop?ssl_mode=require&ssl_ca=testdata/ca.pem")?.close()
+  mysql.connect("mysql://ana:secret@localhost:23334/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem")?.close()
   l.close_listener()
 }

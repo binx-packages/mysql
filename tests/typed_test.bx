@@ -6,7 +6,7 @@
 import mysql
 import time
 
-let URL = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=testdata/ca.pem"
+let URL = "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:53306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
 
 type Address {
   street: String

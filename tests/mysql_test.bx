@@ -1,5 +1,5 @@
 // Against a real MySQL or MariaDB: run with ./test.sh, which starts one
-// in Docker (testdata/init.sql makes its users and databases).
+// in Docker (tests/data/init.sql makes its users and databases).
 
 import env
 import mysql
@@ -12,7 +12,7 @@ fn url() -> String {
 }
 
 fn tls() -> String {
-  "ssl_mode=require&ssl_ca=testdata/ca.pem"
+  "ssl_mode=require&ssl_ca=tests/data/ca.pem"
 }
 
 fn mariadb() -> Bool {
@@ -78,14 +78,14 @@ fn test_a_full_login_without_tls_needs_the_servers_key() -> ! {
   assert(e.message.contains("server_public_key"), e.message)
 
   // ...and works with the key from a file, or asked from the server.
-  mysql.connect("{sha}?ssl_mode=disable&server_public_key=testdata/server_public_key.pem").close()
+  mysql.connect("{sha}?ssl_mode=disable&server_public_key=tests/data/server_public_key.pem").close()
   mysql.connect("{sha}?ssl_mode=disable&allow_public_key_retrieval=yes").close()
   mysql.connect("{sha}?{tls()}").close()
 
   // A key file that isn't there, or isn't a key.
-  let missing = failure(mysql.connect("{sha}?ssl_mode=disable&server_public_key=testdata/nothing.pem"))
+  let missing = failure(mysql.connect("{sha}?ssl_mode=disable&server_public_key=tests/data/nothing.pem"))
   assert(missing.message.contains("can't read server_public_key"), missing.message)
-  let wrong = failure(mysql.connect("{sha}?ssl_mode=disable&server_public_key=testdata/ca.pem"))
+  let wrong = failure(mysql.connect("{sha}?ssl_mode=disable&server_public_key=tests/data/ca.pem"))
   assert(wrong.message.contains("server_public_key"), wrong.message)
 }
 
@@ -114,11 +114,11 @@ fn test_certificates_are_checked() -> ! {
   // The system's authorities don't know the test one.
   let e = failure(mysql.connect("{url()}?ssl_mode=require"))
   assert_eq(mysql.kind_text(e.kind), "Unavailable")
-  let stranger = failure(mysql.connect("{url()}?ssl_mode=require&ssl_ca=testdata/stranger-ca.pem"))
+  let stranger = failure(mysql.connect("{url()}?ssl_mode=require&ssl_ca=tests/data/stranger-ca.pem"))
   assert_eq(mysql.kind_text(stranger.kind), "Unavailable")
 
   // With prefer too: a certificate that fails is refused, never skipped.
-  let prefer = failure(mysql.connect("{url()}?ssl_mode=prefer&ssl_ca=testdata/stranger-ca.pem"))
+  let prefer = failure(mysql.connect("{url()}?ssl_mode=prefer&ssl_ca=tests/data/stranger-ca.pem"))
   assert_eq(mysql.kind_text(prefer.kind), "Unavailable")
 }
 
@@ -466,7 +466,7 @@ fn test_a_client_certificate() -> ! {
   // A user created with REQUIRE X509: refused without a certificate.
   let cert_user = "mysql://cert_user:cert%20secret@127.0.0.1:53306/shop?{tls()}"
   assert_eq(mysql.kind_text(failure(mysql.connect(cert_user)).kind), "Unauthorized")
-  let db = mysql.connect(cert_user + "&ssl_cert=testdata/client.pem&ssl_key=testdata/client.key")
+  let db = mysql.connect(cert_user + "&ssl_cert=tests/data/client.pem&ssl_key=tests/data/client.key")
   assert_eq(db.one("select current_user() as who", []).string("who") ?? "", "cert_user@%")
   db.close()
 }
@@ -477,6 +477,6 @@ fn test_a_full_login_with_the_servers_key() -> ! {
   }
   // Users that never logged in over TLS: MySQL has no cached password,
   // so it asks for the whole one, sent encrypted with its RSA key.
-  mysql.connect("mysql://key_user:key%20secret@127.0.0.1:53306/shop?ssl_mode=disable&server_public_key=testdata/server_public_key.pem").close()
+  mysql.connect("mysql://key_user:key%20secret@127.0.0.1:53306/shop?ssl_mode=disable&server_public_key=tests/data/server_public_key.pem").close()
   mysql.connect("mysql://fetch_user:fetch%20secret@127.0.0.1:53306/shop?ssl_mode=disable&allow_public_key_retrieval=yes").close()
 }
