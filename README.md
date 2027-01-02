@@ -85,8 +85,9 @@ Settings after the `?`:
 | `ssl_cert`, `ssl_key` | none | A client certificate and its key, for a user created with `REQUIRE X509`. |
 | `server_public_key` | none | The server's RSA public key (a PEM file), to send the password safely without TLS. |
 | `allow_public_key_retrieval` | `no` | `yes`: without TLS or a key file, ask the server for its key. A man in the middle could answer with his own: use only on a network you trust. |
-| `connect_timeout` | none | Seconds to wait for the connection and the login, as in the `mysql` client. |
+| `connect_timeout` | `30` | Seconds to wait for the connection and the login, as in the `mysql` client. 0: as long as it takes. |
 | `timeout` | none | Milliseconds to wait for each answer; past it, the statement is stopped. See [time limits](#time-limits-and-cancelling). |
+| `pool_timeout` | `30000` | Milliseconds that a process waits for a connection of [the pool](#the-pool). 0: as long as it takes. |
 | `statement_cache` | `100` | How many queries a connection remembers: one that runs again isn't read and planned again by the server. `0` turns it off, for a program between you and the server that shares connections. MySQL keeps at most 16,382 statements for all its connections (`max_prepared_stmt_count`). |
 | `application_name` | `binx` | The connection's `program_name`, shown in `performance_schema.session_connect_attrs`. |
 | `connection_attributes` | none | Your own attributes for that table, as `name:value` pairs separated by commas: `team:billing,region:qc`. |
@@ -218,9 +219,9 @@ for request in requests {
 }
 ```
 
-- Each call (`query`, `exec`, `run`, `transaction`...) borrows a connection and gives it back when done. A process waits while all of them are busy.
+- Each call (`query`, `exec`, `run`, `transaction`...) borrows a connection and gives it back when done. While all of them are busy a process waits its turn, 30 seconds at most: then it fails with `Unavailable`, and `e.fields["timeout"]` is `"yes"`. Without that limit, one connection that never comes back would hold everybody for ever. `?pool_timeout=5000` in the address makes it 5 seconds, and 0 waits for as long as it takes; `db.with_timeout(ms)`, when it's shorter, counts for the waiting too.
 - A connection that comes back broken is closed and replaced. One left inside a transaction is rolled back. One held by a process that crashes is closed. No connection is ever lost.
-- The first connection opens at once, so a wrong address or password fails at `pool(...)`. The others open when they're needed.
+- The first connection opens at once, so a wrong address or password fails at `pool(...)`. The others open when they're needed, each in a process of its own: while the database is slow to take one more, whoever waits gets the connections that come back. A pool never opens more than `size`, also when a thousand processes ask at once.
 - `db.acquire()` takes one connection for yourself: for a prepared statement, a cancel, or several calls in a row on the same connection. `close()` gives it back.
 - A connection that the server closed while it rested (a restart, a limit on idle ones) is replaced before it's lent: the query that comes never knows. Looking costs about a microsecond, and no trip to the server.
 - A query on the pool is one trip to the server, as on a connection of its own. Give a connection back inside a transaction, and the pool rolls it back.
@@ -271,7 +272,8 @@ for shard in db.all() {
 
 | | Does |
 |---|---|
-| `?connect_timeout=5` | Gives up connecting and logging in after 5 seconds. |
+| `?connect_timeout=5` | Gives up connecting and logging in after 5 seconds (30 by itself). |
+| `?pool_timeout=ms` | Waits at most `ms` for a connection of [the pool](#the-pool) (30,000 by itself). |
 | `db.with_timeout(ms)` or `?timeout=ms` | Waits at most `ms` for the server to take the statement, and at most `ms` for each answer. Past it, the statement is stopped on the server (`KILL QUERY`, from a connection of its own), and the call fails with `Unavailable` and `e.fields["timeout"]` set to `"yes"`. That connection isn't used again: a pool replaces it. |
 | `db.cancel()` | From another process, stops the statement this connection is running (`KILL QUERY`): it fails with `Failed` (error 1317, "query execution was interrupted"), and the connection stays usable. |
 

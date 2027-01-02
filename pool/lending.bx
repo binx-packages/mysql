@@ -28,7 +28,10 @@ fn give_back_after(conn: Conn, box: Channel[Ask], e: Error) {
 
 // Borrows a connection for `db`'s work: it reports to `db`'s tracer.
 fn borrow_for(conn: Conn, box: Channel[Ask]) -> Conn! {
-  var c = borrow(box)?
+  // The pool's own limit, or this call's when that is shorter: it counts from here.
+  let own = conn.cfg.pool_timeout
+  let call = conn.cfg.timeout
+  var c = borrow(box, if call > 0 and (own == 0 or call < own) { call } else { own })?
   c.tracer = conn.tracer
   c.cfg.timeout = conn.cfg.timeout
   c

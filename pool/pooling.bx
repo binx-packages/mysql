@@ -3,6 +3,7 @@
 */
 
 import process
+import time
 import connection.addresses.{parse_url}
 import connection.connections.{Conn}
 import connection.settings.{Config}
@@ -36,9 +37,13 @@ fn pool(url: String, size: Int) -> Conn! {
 
 // What the pool's process is asked.
 enum Ask {
-  // A process wants a connection: send it to `reply`. `who` is watched, so
-  // a connection it never gives back (it crashed) is closed.
-  Take(reply: Channel[Conn!], who: Process)
+  // A process wants a connection: send it to `reply`, or a failure once `until` has
+  // passed (a time.now_ms() moment; 0: it waits for as long as it takes). `who` is
+  // watched, so a connection it never gives back (it crashed) is closed.
+  Take(reply: Channel[Conn!], who: Process, until: Int)
+
+  // A connection that was being opened is there, or couldn't be opened.
+  Opened(made: Conn!)
 
   // Connection `id` comes back; `healthy` when it can be lent again.
   Give(id: Int, healthy: Bool)
@@ -54,11 +59,17 @@ enum Ask {
 type Waiter {
   reply: Channel[Conn!]
   who: Process
+  until: Int
 }
 
 // The pool's process: owns every connection, and lends them one at a time.
 // Idle connections and waiting processes are kept in Maps, which keep the
 // order things were added in: the first key is the oldest.
+//
+// It never waits for a server itself: others open the connections, so that one that
+// takes long holds nobody up when another comes back. And it alone decides whether a
+// connection or the end of somebody's time came first, so that nobody gets both, and no
+// connection is lent to one who has gone.
 private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
   // Opened by whoever asked for the pool: the pool's from now on.
   let _ = first.link.keep()
@@ -66,22 +77,67 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
   var lent: Map[Int, Conn] = {}
   var guards: Map[Int, Process] = {}
   var waiting: Map[Int, Waiter] = {}
+  // All there are, those being opened too (`opening`): never more than `size`.
   var count = 1
+  var opening = 0
   var serial = 0
   var closed = false
+  // When the time of the first of those who wait is up; 0: nobody has a limit.
+  var next = 0
 
-  for ask in box {
-    match ask {
-      Take(reply, who) -> {
+  while true {
+    let came = if next == 0 {
+      box.receive()
+    } else {
+      box.receive_within((next - time.now_ms()).to_float().max(0.0).to_int() ?? 0).value()
+    }
+    // The connection that has just been opened, if any.
+    var fresh = -1
+
+    match came {
+      none -> {}
+
+      some(Take(reply, who, until)) -> {
         if closed {
           reply.send(Unavailable("mysql: the pool is closed"))
         } else {
           serial += 1
-          waiting[serial] = Waiter(reply, who)
+          waiting[serial] = Waiter(reply, who, until)
+          if until > 0 and (next == 0 or until < next) {
+            next = until
+          }
         }
       }
 
-      Give(id, healthy) -> {
+      some(Opened(made)) -> {
+        opening -= 1
+        match made {
+          ok(c) -> {
+            if not closed and c.link.keep() {
+              serial += 1
+              fresh = serial
+              idle[serial] = c
+            } else {
+              c.close()
+              count -= 1
+            }
+          }
+          err(e) -> {
+            count -= 1
+            // Whoever waits for longest hears why.
+            let waiters = waiting.keys()
+            if waiters.len() > 0 {
+              match waiting[waiters[0]] {
+                some(w) -> w.reply.send(e)
+                none -> {}
+              }
+              waiting.remove(waiters[0])
+            }
+          }
+        }
+      }
+
+      some(Give(id, healthy)) -> {
         // Back in time: its guard isn't needed.
         match guards[id] {
           some(g) -> g.stop()
@@ -105,7 +161,7 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
         }
       }
 
-      Lost(id) -> {
+      some(Lost(id)) -> {
         // Its process ended holding it, in the middle of who knows what:
         // close it, and the server rolls back whatever was open.
         guards.remove(id)
@@ -120,7 +176,7 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
         }
       }
 
-      Shut -> {
+      some(Shut) -> {
         // Idle connections close now; lent ones when they come back.
         closed = true
 
@@ -136,57 +192,61 @@ private fn keep(box: Channel[Ask], cfg: Config, size: Int, first: Conn) {
       }
     }
 
-    // Serve whoever waits, oldest first, while a connection is idle or
-    // there's room to open one.
-    for wid in waiting.keys() {
-      let w = waiting[wid] ?? Waiter(channel(), process.current())
+    // Serve whoever waits, oldest first, while a connection is idle.
+    while idle.len() > 0 and waiting.len() > 0 {
+      let wid = waiting.keys()[0]
+      let w = waiting[wid] ?? Waiter(channel(), process.current(), 0)
+      waiting.remove(wid)
 
-      if w.who.ended() {
-        // It ended while waiting: it needs nothing.
-        waiting.remove(wid)
-        continue
-      }
-
-      var conn: Conn? = none
-
-      let rested = idle.len() > 0
-      if rested {
+      // One that ended while waiting needs nothing.
+      if not w.who.ended() {
         let oldest = idle.keys()[0]
-        conn = idle[oldest]
-        idle.remove(oldest)
+        match idle[oldest] {
+          none -> {}
+          some(c) -> {
+            idle.remove(oldest)
+            serial += 1
 
-      } else if count < size {
-        match cfg.open() {
-          ok(c) -> {
-            conn = c
-            count += 1
-          }
-          err(e) -> {
-            waiting.remove(wid)
-            w.reply.send(e)
-            continue
+            var lend = c
+            lend.lent = serial
+            lend.home = box
+            lend.rested = oldest != fresh
+
+            lent[serial] = c
+            guards[serial] = spawn guard(w.who, serial, box)
+            w.reply.send(lend)
           }
         }
       }
+    }
 
-      match conn {
-        none -> break
-        some(c) -> {
+    // One more connection for each of the others, while there's room.
+    while waiting.len() > opening and count < size {
+      count += 1
+      opening += 1
+      spawn open_one(box, cfg)
+    }
+
+    // Those whose time is up.
+    if next > 0 and time.now_ms() >= next {
+      let now = time.now_ms()
+      next = 0
+      for wid, w in waiting {
+        if w.until > 0 and now >= w.until {
           waiting.remove(wid)
-          serial += 1
-
-          var lend = c
-          lend.lent = serial
-          lend.home = box
-          lend.rested = rested
-
-          lent[serial] = c
-          guards[serial] = spawn guard(w.who, serial, box)
-          w.reply.send(lend)
+          w.reply.send(Unavailable("mysql: no connection of the pool was free in time (pool_timeout). In a transaction, use `tx`: `db` asks for another connection", {"timeout": "yes"}))
+        } else if w.until > 0 and (next == 0 or w.until < next) {
+          next = w.until
         }
       }
     }
   }
+}
+
+// Opens a connection for the pool.
+private fn open_one(box: Channel[Ask], cfg: Config) {
+  let made: Conn! = cfg.open()
+  box.send(Opened(made))
 }
 
 // Waits for the borrowing process to end, and tells the pool if it ended
@@ -198,14 +258,16 @@ private fn guard(who: Process, id: Int, box: Channel[Ask]) {
 }
 
 /*
-  Asks the pool for a connection, and waits for it. One that died while it
-  rested (the server restarted, or closes connections nobody uses) goes back
-  to be closed, and the pool gives another: the query that comes never knows.
+  Asks the pool for a connection, and waits for it, at most `ms` (0: as long as it
+  takes). One that died while it rested (the server restarted, or closes connections
+  nobody uses) goes back to be closed, and the pool gives another: the query that comes
+  never knows.
 */
-fn borrow(box: Channel[Ask]) -> Conn! {
+fn borrow(box: Channel[Ask], ms: Int) -> Conn! {
+  let until = if ms > 0 { time.now_ms() + ms } else { 0 }
   while true {
     let reply: Channel[Conn!] = channel()
-    box.send(Take(reply, process.current()))
+    box.send(Take(reply, process.current(), until))
 
     // The pool always answers (it never closes its mailbox).
     let c: Conn = reply.receive() ?? Unavailable("mysql: the pool is closed")

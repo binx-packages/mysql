@@ -27,7 +27,7 @@ fn parse_url(url: String) -> Config! {
     return Invalid("mysql: the address must start with mysql:// or mariadb://, like mysql://user:password@localhost:3306/shop")
   }
 
-  var cfg = Config("localhost", 3306, "", "", "", "prefer", "", "", "", "", false, "binx", [], false, "+00:00", "", "", 0, 0, [], "any", false)
+  var cfg = Config("localhost", 3306, "", "", "", "prefer", "", "", "", "", false, "binx", [], false, "+00:00", "", "", 30_000, 0, [], "any", false)
 
   // The settings, after `?`.
   match rest.find("?") {

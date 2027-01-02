@@ -47,7 +47,7 @@ type Config {
   collation: String
   sql_mode: String
 
-  // Time limits in milliseconds; 0 waits as long as it takes.
+  // Time limits in milliseconds; 0 waits as long as it takes. (pool_timeout: below.)
   connect_timeout: Int      // reaching the server and logging in
   timeout: Int              // how long BinX waits for each answer
 
@@ -61,6 +61,9 @@ type Config {
 
   // load_balance_hosts=random: the servers in a random order.
   balance: Bool
+
+  // How long a process waits for a connection of a pool.
+  pool_timeout: Int = 30_000
 
   // How many statements a connection remembers, to run the ones that repeat
   // without sending and planning them again. 0: none.
@@ -135,7 +138,7 @@ type Config {
       }
       c.found_rows = value == "yes" or value == "true"
 
-    } else if key == "connect_timeout" or key == "timeout" or key == "statement_cache" {
+    } else if key == "connect_timeout" or key == "timeout" or key == "pool_timeout" or key == "statement_cache" {
       let n = value.to_int() ?? -1
       if n < 0 {
         return Invalid("mysql: {key} must be a whole number, not \"{value}\"")
@@ -143,6 +146,8 @@ type Config {
       if key == "connect_timeout" {
         // In seconds, as the mysql client reads it.
         c.connect_timeout = n * 1000
+      } else if key == "pool_timeout" {
+        c.pool_timeout = n
       } else if key == "statement_cache" {
         c.statement_cache = n
       } else {
@@ -162,7 +167,7 @@ type Config {
       c.balance = value == "random"
 
     } else {
-      return Invalid("mysql: unknown setting \"{key}\" in the address (known: ssl_mode, ssl_ca, ssl_cert, ssl_key, server_public_key, allow_public_key_retrieval, connect_timeout, timeout, application_name, connection_attributes, client_found_rows, time_zone, collation, sql_mode, target_session_attrs, load_balance_hosts, statement_cache)")
+      return Invalid("mysql: unknown setting \"{key}\" in the address (known: ssl_mode, ssl_ca, ssl_cert, ssl_key, server_public_key, allow_public_key_retrieval, connect_timeout, timeout, pool_timeout, application_name, connection_attributes, client_found_rows, time_zone, collation, sql_mode, target_session_attrs, load_balance_hosts, statement_cache)")
     }
 
     c

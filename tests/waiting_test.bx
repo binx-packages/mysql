@@ -1,0 +1,391 @@
+/*
+  Who waits for a connection of a pool: for how long, and what happens when the moment is
+  a bad one. The false servers here answer as MySQL does, and as late as asked.
+*/
+
+import net
+import mysql
+import process
+import shared
+import time
+
+// ------------------------------------------------------------ the pretend server's tools
+
+fn b(xs: List[Int]) -> Bytes {
+  Bytes.from_list(xs) ?? panic("a byte out of range")
+}
+
+fn text(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+fn z() -> Bytes {
+  b([0])
+}
+
+fn le16(n: Int) -> Bytes {
+  b([n & 255, (n >> 8) & 255])
+}
+
+fn le32(n: Int) -> Bytes {
+  b([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >> 24) & 255])
+}
+
+fn lenenc(s: Bytes) -> Bytes {
+  b([s.len()]) + s
+}
+
+// Sends one packet with sequence number `seq`.
+fn send(c: net.Conn, seq: Int, payload: Bytes) {
+  let n = payload.len()
+  let _ = c.write_bytes(b([n & 255, (n >> 8) & 255, (n >> 16) & 255, seq]) + payload)
+}
+
+// Reads one packet from the client: its payload. Packets a client sends
+// in one write may come together, so what's left is kept in `held`.
+type Wire {
+  c: net.Conn
+  held: Bytes
+
+  fn next(self) -> Got {
+    var buf = self.held
+    while buf.len() < 4 {
+      buf = buf + (self.c.read_bytes() ?? panic("the client left"))
+    }
+    let n = buf.byte(0) | (buf.byte(1) << 8) | (buf.byte(2) << 16)
+    while buf.len() < 4 + n {
+      buf = buf + (self.c.read_bytes() ?? panic("the client left"))
+    }
+    Got(buf.slice(4, 4 + n), buf.byte(3), Wire(self.c, buf.slice(4 + n, buf.len())))
+  }
+}
+
+type Got {
+  payload: Bytes
+  seq: Int
+  wire: Wire
+}
+
+// A greeting: version 10, connection 7, a 20-byte challenge, the login
+// method, and every capability but TLS.
+fn nonce() -> Bytes {
+  text("abcdefghijklmnopqrst")
+}
+
+fn greeting(plugin: String) -> Bytes {
+  let caps = 4294967295 - 2048
+  b([10]) + text("8.4.0-pretend") + z() + le32(7) + nonce().slice(0, 8) + z() + le16(caps & 65535) + b([45]) + le16(2) + le16(caps >> 16) + b([21]) + b([0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) + nonce().slice(8, 20) + z() + text(plugin) + z()
+}
+
+fn ok_packet() -> Bytes {
+  b([0, 0, 0, 2, 0, 0, 0])
+}
+
+fn err_packet(code: Int, state: String, message: String) -> Bytes {
+  b([255]) + le16(code) + text("#" + state) + text(message)
+}
+
+fn real() -> String {
+  "mysql://caching_user:p%40ss%3Aw%2Frd%20%C3%A9@127.0.0.1:26306/shop?ssl_mode=require&ssl_ca=tests/data/ca.pem"
+}
+
+// ================================================================ a false server
+
+// What a false server does, and what it saw.
+type Plan {
+  // The first connection opens at once, the others after this many milliseconds.
+  slow: Int = 0
+  // It commits, and the connection breaks before its answer.
+  cut: Bool = false
+  // How many connections it was asked for, how many were being opened at once at
+  // most, and how many commits came.
+  asked: shared.Number
+  opening: shared.Number
+  most: shared.Number
+  commits: shared.Number
+}
+
+fn plan(slow: Int, cut: Bool) -> Plan {
+  Plan(slow, cut, shared.number(0), shared.number(0), shared.number(0), shared.number(0))
+}
+
+fn serve(l: net.Listener, p: Plan) {
+  while true {
+    match l.accept() {
+      some(c) -> spawn talk(c, p)
+      none -> return
+    }
+  }
+}
+
+// One connection: the login, and then an answer to each command.
+fn talk(c: net.Conn, p: Plan) {
+  if p.asked.add(1) > 1 and p.slow > 0 {
+    let now = p.opening.add(1)
+    if now > p.most.get() {
+      p.most.set(now)
+    }
+    time.sleep(p.slow)
+    p.opening.add(-1)
+  }
+  send(c, 0, greeting("mysql_native_password"))
+
+  var held = "".to_bytes()
+  var first = true
+  while true {
+    let more = c.read_bytes() ?? "".to_bytes()
+    if more.len() == 0 {
+      c.close()
+      return
+    }
+    held = held + more
+    while held.len() >= 4 {
+      let n = held.byte(0) | (held.byte(1) << 8) | (held.byte(2) << 16)
+      if held.len() < 4 + n {
+        break
+      }
+      let seq = held.byte(3)
+      let payload = held.slice(4, 4 + n)
+      held = held.slice(4 + n, held.len())
+      if first {
+        first = false
+        send(c, seq + 1, ok_packet())
+        continue
+      }
+      // COM_QUIT.
+      if payload.byte(0) == 1 {
+        c.close()
+        return
+      }
+      let said = (payload.slice(1, payload.len()).to_string() ?? "").lower()
+      if said.contains("commit") {
+        p.commits.add(1)
+        if p.cut {
+          c.close()
+          return
+        }
+      }
+      send(c, 1, ok_packet())
+    }
+  }
+}
+
+// A pool on a false server of its own.
+fn pool_on(p: Plan, size: Int, settings: String) -> mysql.Conn! {
+  let l = net.listen(0) ?? panic("no free port")
+  spawn serve(l, p)
+  mysql.pool("mysql://ana:secret@127.0.0.1:{l.port}/shop?ssl_mode=disable{settings}", size)
+}
+
+// Keeps a connection for `ms`.
+fn hold(db: mysql.Conn, ms: Int) {
+  let one = db.acquire() catch e { panic(e.message) }
+  time.sleep(ms)
+  one.close()
+}
+
+// ================================================================ for how long
+
+// Nobody waited with a limit: a connection that never came back held everybody, for ever.
+fn test_who_waits_has_a_time_limit() -> ! {
+  let db = mysql.pool(real() + "&pool_timeout=200", 1)
+  let held = db.acquire()
+
+  let start = time.now_ms()
+  match db.exec("select 1", []) {
+    ok(_) -> assert(false, "it ran on a connection that somebody has")
+    err(e) -> {
+      assert_eq(e.message, "mysql: no connection of the pool was free in time (pool_timeout). In a transaction, use `tx`: `db` asks for another connection")
+      assert_eq(e.fields["timeout"] ?? "", "yes")
+    }
+  }
+  let took = time.now_ms() - start
+  assert(took >= 190 and took < 3_000, "{took} ms")
+
+  // A call with a shorter limit of its own waits no longer than that.
+  let quick = time.now_ms()
+  let late: Int! = db.with_timeout(50).exec("select 1", [])
+  match late {
+    ok(_) -> assert(false, "it ran")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert(time.now_ms() - quick < 190, "it waited for the pool's limit")
+
+  held.close()
+  assert_eq(db.one("select 7 as n", []).int("n") ?? 0, 7)
+  db.close()
+}
+
+// Without a limit, on purpose.
+fn test_a_pool_without_a_limit() -> ! {
+  let db = mysql.pool(real() + "&pool_timeout=0", 1)
+  spawn hold(db, 400)
+  time.sleep(100)
+  assert_eq(db.one("select 7 as n", []).int("n") ?? 0, 7)
+  db.close()
+}
+
+// The limit of a call counts on a connection that the pool lends, too.
+fn test_a_calls_limit_holds_on_a_pool() -> ! {
+  let db = mysql.pool(real(), 1)
+  let start = time.now_ms()
+  match db.with_timeout(200).exec("do sleep(3)", []) {
+    ok(_) -> assert(false, "it slept for 3 seconds")
+    err(e) -> assert_eq(e.fields["timeout"] ?? "", "yes")
+  }
+  assert(time.now_ms() - start < 2_500, "it took {time.now_ms() - start} ms")
+  assert_eq(db.one("select 7 as n", []).int("n") ?? 0, 7)
+  db.close()
+}
+
+// ================================================================ bad moments
+
+fn use_one(db: mysql.Conn, inside: shared.Number, worst: shared.Number, got: shared.Number, ms: Int) {
+  let one = db.acquire() catch _ {
+    return
+  }
+  got.add(1)
+  let now = inside.add(1)
+  if now > worst.get() {
+    worst.set(now)
+  }
+  time.sleep(ms)
+  inside.add(-1)
+  one.close()
+}
+
+// Somebody's time is up at the very moment the connection comes back, and another asks.
+fn test_the_time_ends_as_the_connection_comes() -> ! {
+  let p = plan(0, false)
+  let db = pool_on(p, 1, "&pool_timeout=40")
+  let inside = shared.number(0)
+  let worst = shared.number(0)
+  let got = shared.number(0)
+  for _ in 0..20 {
+    let a = spawn use_one(db, inside, worst, got, 40)
+    let b = spawn use_one(db, inside, worst, got, 1)
+    time.sleep(40)
+    let c = spawn use_one(db, inside, worst, got, 1)
+    a.wait()
+    b.wait()
+    c.wait()
+  }
+  assert_eq(worst.get(), 1)
+  assert_eq(inside.get(), 0)
+
+  // It was never lost: the next one gets it, the same one as at the start.
+  let before = got.get()
+  let last = spawn use_one(db, inside, worst, got, 1)
+  last.wait()
+  assert_eq(got.get(), before + 1)
+  assert_eq(p.asked.get(), 1)
+  db.close()
+}
+
+fn ask(db: mysql.Conn, served: Channel[Int], start: Int) {
+  let one = db.acquire() catch _ {
+    served.send(-1)
+    return
+  }
+  served.send(time.now_ms() - start)
+  one.close()
+}
+
+// The pool's process opened connections itself: while the database was slow to take one
+// more, nobody got the connections that came back.
+fn test_a_slow_new_connection_holds_nobody_up() -> ! {
+  let p = plan(2_500, false)
+  let db = pool_on(p, 4, "")
+  let start = time.now_ms()
+  let holder = spawn hold(db, 200)
+  time.sleep(50)
+  let served: Channel[Int] = channel()
+  for _ in 0..100 {
+    spawn ask(db, served, start)
+  }
+  var slowest = 0
+  for _ in 0..100 {
+    let took = served.receive() ?? -1
+    assert(took >= 0, "one was refused")
+    if took > slowest {
+      slowest = took
+    }
+  }
+  assert(slowest < 2_000, "the last one waited {slowest} ms")
+  holder.wait()
+
+  // A hundred waited, and the database was asked for three more, never for a hundred.
+  assert(p.asked.get() <= 4, "{p.asked.get()} connections")
+  assert(p.most.get() <= 3, "{p.most.get()} at once")
+  db.close()
+}
+
+// Closed while a connection is being opened: that one is closed as it comes.
+fn test_closed_while_one_is_being_opened() -> ! {
+  let p = plan(300, false)
+  let db = pool_on(p, 2, "")
+  let held = db.acquire()
+  let served: Channel[Int] = channel()
+  spawn ask(db, served, time.now_ms())
+  time.sleep(100)
+  db.close()
+  assert_eq(served.receive() ?? 0, -1)
+  time.sleep(400)
+  held.close()
+  assert_eq(p.asked.get(), 2)
+}
+
+// ================================================================ what the one before left
+
+fn leave_it_open(db: mysql.Conn, ready: Channel[Bool]) {
+  let one = db.acquire() catch e { panic(e.message) }
+  let _ = one.run("begin") catch e { panic(e.message) }
+  let _ = one.run("insert into left_open values (1)") catch e { panic(e.message) }
+  ready.send(true)
+  time.sleep(60_000)
+}
+
+// A process is stopped in the middle of its transaction: the next one with the pool's
+// only connection sees nothing of it, and isn't inside it.
+fn test_a_transaction_goes_with_its_process() -> ! {
+  let db = mysql.pool(real(), 1)
+  db.run("drop table if exists left_open")
+  db.run("create table left_open (n int)")
+  let ready: Channel[Bool] = channel()
+  let p = spawn leave_it_open(db, ready)
+  let _ = ready.receive()
+  p.stop()
+  p.wait()
+  let one = db.acquire()
+  assert_eq(one.status(), mysql.Idle)
+  assert_eq(one.one("select count(*) as n from left_open", []).int("n") ?? -1, 0)
+  one.close()
+  db.run("drop table left_open")
+  db.close()
+}
+
+// The network breaks after the server saved everything, and before it could say so: the
+// caller hears that it isn't known, the work isn't done twice, and the connection is gone.
+fn test_an_answer_to_commit_that_never_comes() -> ! {
+  let p = plan(0, true)
+  let db = pool_on(p, 1, "")
+  let out: ! = db.transaction(fn(tx) -> ! {
+    tx.run("insert into orders values (1)")
+  })
+  match out {
+    ok -> assert(false, "nobody said that it was saved")
+    err(e) -> assert_eq(e.fields["broken"] ?? "", "yes")
+  }
+  assert_eq(p.commits.get(), 1)
+  db.run("set a = 1")
+  assert_eq(p.asked.get(), 2)
+  db.close()
+}
+
+// Connecting has a limit of 30 seconds by itself; 0 takes it away.
+fn test_connecting_without_a_limit_when_nobody_listens() {
+  match mysql.connect("mysql://ana@127.0.0.1:1/shop?connect_timeout=0") {
+    ok(_) -> assert(false, "somebody listens on port 1")
+    err(e) -> assert(e.message.contains("could not connect to 127.0.0.1:1"), e.message)
+  }
+}
